@@ -1,7 +1,7 @@
 # WoofWare.KnuthPlass
 
 [![NuGet version](https://img.shields.io/nuget/v/WoofWare.KnuthPlass.svg?style=flat-square)](https://www.nuget.org/packages/WoofWare.KnuthPlass)
-[![GitHub Actions status](https://github.com/WoofWare/WoofWare.KnuthPlass/actions/workflows/dotnet.yaml/badge.svg)](https://github.com/WoofWare/WoofWare.KnuthPlass/actions?query=branch%3Amain)
+[![GitHub Actions status](https://github.com/WoofWare/WoofWare.KnuthPlass/actions/workflows/ci.yaml/badge.svg)](https://github.com/WoofWare/WoofWare.KnuthPlass/actions?query=branch%3Amain)
 [![License file](https://img.shields.io/github/license/WoofWare/WoofWare.KnuthPlass)](./LICENSE.md)
 
 <picture>
