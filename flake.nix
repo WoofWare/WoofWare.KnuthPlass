@@ -70,7 +70,7 @@
         packages =
           [
             pkgs.alejandra
-            pkgs.markdown-link-check
+            pkgs.lychee
             pkgs.shellcheck
             pkgs.xmlstarlet
             pkgs.claude-code
