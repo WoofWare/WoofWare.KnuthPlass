@@ -276,7 +276,10 @@ module LineBreaker =
             0.0f
         elif diff > 0.0 then
             if effectiveStretch > 0.0 then
-                float32 (diff / effectiveStretch)
+                if fitsExactly options.LineWidth (actualWidth + effectiveStretch) then
+                    1.f
+                else
+                    float32 (diff / effectiveStretch)
             else
                 noStretchRatio
         // Clamp overfull lines to ratio -1.0.
@@ -445,6 +448,8 @@ module LineBreaker =
         trace (fun () -> $"=== Starting tryBreakLines: isFinalPass=%b{isFinalPass} ===")
         let n = items.Length
         let sums = precomputed.Sums
+        // Include the current legal endpoint when pruning. In particular,
+        // an underfull line above tolerance is still a viable rescue.
         let bounds = precomputed.FutureWidths
         let forcedBreakAhead = precomputed.ForcedBreakAhead
 
@@ -661,7 +666,10 @@ module LineBreaker =
                     ValueSome 0.0f
                 elif diff > 0.0 then
                     if totalStretch > 0.0 then
-                        ValueSome (float32 (diff / totalStretch))
+                        if fitsExactly options.LineWidth (adjustedWidth + totalStretch) then
+                            ValueSome 1.f
+                        else
+                            ValueSome (float32 (diff / totalStretch))
                     else
                         ValueSome noStretchRatio
                 elif adjustedShrink > 0.0 then
@@ -721,7 +729,7 @@ module LineBreaker =
 
                         let ratioResult, actualWidth, _ = computeRatioFromTriple curActiveWidth i
 
-                        let minPossibleWidth = minimumWidth sums maxCompression prevPos bounds.[i]
+                        let minPossibleWidth = minimumWidth sums maxCompression prevPos bounds.[i - 1]
 
                         let forcedBreakInTail = forcedBreakAhead.[prevPos]
 

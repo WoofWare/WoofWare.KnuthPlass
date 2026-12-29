@@ -314,3 +314,19 @@ module BasicTests =
         LineBreaker.breakLines (LineBreakOptions.Default 100.f) items
         |> Array.map (fun l -> l.End, l.AdjustmentRatio)
         |> shouldEqual [| 5, -1.f |]
+
+    [<Test>]
+    let ``Full stretch at target precision stays in the same fitness class`` () =
+        let items =
+            [|
+                Items.box 10.4f
+                Items.glue 1.f 0.5f 0.f
+                Items.box 68.1f
+                Items.penalty 0.f 0.f false
+                Items.penalty 0.5f 100.f true
+                Items.box 80.f
+            |]
+
+        LineBreaker.breakLines (LineBreakOptions.Default 80.f) items
+        |> Array.map (fun l -> l.End, l.AdjustmentRatio)
+        |> shouldEqual [| 4, 1.f ; 6, 0.f |]
