@@ -121,6 +121,19 @@ module LineBreaker =
     let private fitsExactly (target : float32) (width : float) =
         float32 width = target || abs (float target - width) < 1e-6
 
+    // Snap only near a fitness boundary, and only when the adjusted
+    // width really rounds to the requested single-precision width.
+    // The absolute width tolerance would distort ratios for tiny glue.
+    let private adjustmentRatio (target : float32) width capacity =
+        let ratio = (float target - width) / capacity
+        let boundary = if abs ratio < 0.75 then 0.5 else 1.0
+        let boundary = if ratio < 0.0 then -boundary else boundary
+
+        if abs (ratio - boundary) < 1e-4 && float32 (width + boundary * capacity) = target then
+            float32 boundary
+        else
+            float32 ratio
+
     let private minimumRatio = -1.0f - 1e-6f
     // A ratio just below the cutoff can round up to minimumRatio. Allow
     // one further representable step when bounding future compression.
@@ -197,6 +210,20 @@ module LineBreaker =
         else
             0.0f, false
 
+    // Subtracting two large compressed prefixes can lose the last few
+    // bits of a line. Round each operation outwards for pruning only.
+    let private lowerCompressed compression width shrink =
+        if compression = 1.0 then
+            width - shrink
+        else
+            Math.BitDecrement (width - Math.BitIncrement (compression * shrink))
+
+    let private upperCompressed compression width shrink =
+        if compression = 1.0 then
+            width - shrink
+        else
+            Math.BitIncrement (width - Math.BitDecrement (compression * shrink))
+
     // For signed shrink, min(width, width - shrink) is the narrowest
     // possible line. Minimise both expressions separately over *legal*
     // endpoints. Subtract the corresponding prefix only after taking
@@ -215,8 +242,17 @@ module LineBreaker =
                     | Penalty p -> j, float p.Width
                     | _ -> j, 0.0
 
+                // A positive discretionary width disappears if we skip
+                // this break. Keep that unbroken prefix eligible. Rescue
+                // comparisons use actual endpoint widths.
+                let extra =
+                    if compression = 1.0 || fst (getPenaltyAt items j) = Single.NegativeInfinity then
+                        extra
+                    else
+                        min 0.0 extra
+
                 let width = sums.Width.[past] + extra
-                let shrunk = width - compression * sums.Shrink.[past]
+                let shrunk = lowerCompressed compression width sums.Shrink.[past]
 
                 if fst (getPenaltyAt items j) = Single.NegativeInfinity then
                     // A candidate cannot cross a mandatory break.
@@ -233,7 +269,8 @@ module LineBreaker =
     let private minimumWidth (sums : CumulativeSums) compression startIdx (struct (natural, compressed)) =
         min
             (natural - sums.Width.[startIdx])
-            (compressed - (sums.Width.[startIdx] - compression * sums.Shrink.[startIdx]))
+            (compressed
+             - upperCompressed compression sums.Width.[startIdx] sums.Shrink.[startIdx])
 
     let private computePrecomputedState (items : Item[]) : PrecomputedState =
         let n = items.Length
@@ -338,10 +375,7 @@ module LineBreaker =
             0.0f
         elif diff > 0.0 then
             if effectiveStretch > 0.0 then
-                if fitsExactly options.LineWidth (actualWidth + effectiveStretch) then
-                    1.f
-                else
-                    float32 (diff / effectiveStretch)
+                adjustmentRatio options.LineWidth actualWidth effectiveStretch
             else
                 noStretchRatio
         // Clamp overfull lines to ratio -1.0.
@@ -350,7 +384,7 @@ module LineBreaker =
         // ratio in that case. However, we need to return a usable value for our API, and -1.0
         // is a sensible convention meaning "maximally compressed / overfull".
         else if totalShrink > 0.0 then
-            max -1.0f (float32 (diff / totalShrink))
+            max -1.0f (adjustmentRatio options.LineWidth actualWidth totalShrink)
         else
             // No shrink available but line is overfull: return -1.0 as our convention
             // for "maximally compressed". This provides a usable value rather than NaN/infinity.
@@ -682,21 +716,11 @@ module LineBreaker =
                     ValueSome 0.0f
                 elif diff > 0.0 then
                     if totalStretch > 0.0 then
-                        if fitsExactly options.LineWidth (adjustedWidth + totalStretch) then
-                            ValueSome 1.f
-                        else
-                            ValueSome (float32 (diff / totalStretch))
+                        ValueSome (adjustmentRatio options.LineWidth adjustedWidth totalStretch)
                     else
                         ValueSome noStretchRatio
                 elif adjustedShrink > 0.0 then
-                    // Apply the same resolution at maximum compression.
-                    if
-                        -diff > adjustedShrink
-                        && fitsExactly options.LineWidth (adjustedWidth - adjustedShrink)
-                    then
-                        ValueSome -1.f
-                    else
-                        ValueSome (float32 (diff / adjustedShrink))
+                    ValueSome (adjustmentRatio options.LineWidth adjustedWidth adjustedShrink)
                 else
                     ValueNone
 

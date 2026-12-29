@@ -241,3 +241,22 @@ module BugReproductionTests =
 
         lines.Length |> shouldBeGreaterThan 48
         String.concat " " lines |> shouldEqual (String.concat " " words)
+
+    [<Test>]
+    let ``A discretionary hyphen cannot swallow a fitting previous word`` () =
+        let hyphenate word =
+            if word = "abcdefgh" then
+                FilteredPriorities.unfiltered [| 0uy ; 0uy ; 0uy ; 0uy ; 1uy ; 0uy ; 0uy |]
+            else
+                TestHelpers.noHyphenation word
+
+        let text =
+            Text.format
+                (LineBreakOptions.DefaultMonospace 5.f)
+                Text.defaultWordWidth
+                Items.monospaceGlue
+                50.f
+                hyphenate
+                "hello abcdefgh world"
+
+        text.Split(System.Environment.NewLine).[0] |> shouldEqual "hello"
