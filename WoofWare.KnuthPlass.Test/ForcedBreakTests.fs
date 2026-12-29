@@ -119,7 +119,7 @@ module ForcedBreakTests =
 
     [<Test>]
     let ``Mid-paragraph forced break survives overfull first line`` () =
-        // First line is overfull; forced break comes later. Ensure we still produce two lines.
+        // Isolate the oversized box and preserve the later mandatory break.
         let items =
             [|
                 Items.box 80.0f
@@ -133,11 +133,8 @@ module ForcedBreakTests =
 
         let lines = LineBreaker.breakLines options items
 
-        lines.Length |> shouldEqual 2
-        lines.[0].Start |> shouldEqual 0
-        lines.[0].End |> shouldEqual 4
-        lines.[1].Start |> shouldEqual 4
-        lines.[1].End |> shouldEqual 5
+        lines |> Array.map (fun l -> l.End) |> shouldEqual [| 2 ; 4 ; 5 |]
+        lines.[0].AdjustmentRatio |> shouldEqual -1.f
 
     [<Test>]
     let ``Multiple forced breaks create multiple lines`` () =

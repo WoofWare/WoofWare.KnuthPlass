@@ -53,13 +53,8 @@ module BugReproductionTests =
     // 2. Tolerance as a feasibility filter (but final pass rescues)
     [<Test>]
     let ``Tolerance filters mid-paragraph breaks but final pass rescues`` () =
-        // TeX treats tolerance as a feasibility cutoff (tex.web:16320-16333): candidates whose
-        // badness exceeds tolerance are pruned. However, on the final pass, TeX keeps a breakpoint
-        // even when over threshold at the paragraph end (tex.web:16815-16829), producing an overfull
-        // box rather than failing.
-        //
-        // This test creates a scenario where the mid-paragraph break exceeds tolerance,
-        // so it gets pruned. TeX then falls back to a single overfull line.
+        // The final pass can use a high-badness break before the
+        // oversized box even though the first pass rejected it.
         let items =
             [|
                 Items.box 1.0f
@@ -69,20 +64,14 @@ module BugReproductionTests =
                 Items.box 100.0f // Force remaining content to be too long for one line
             |]
 
-        // Target: 10.0. Tolerance: 1.0.
-        // Break at position 4: Content width 2.0. Shortfall 8.0. Stretch 2.0. Ratio 4.0. Badness 6400 > 1.
-        // This break is pruned by tolerance.
-        // TeX falls back to final-pass rescue: single overfull line.
         let options =
             { LineBreakOptions.Default 10.0f with
                 Tolerance = 1.0f
             }
 
-        // TeX does NOT reject - it produces an overfull line on the final pass.
         let lines = LineBreaker.breakLines options items
-        lines.Length |> shouldEqual 1
-        // The line is overfull (content > line width); we return -1.0f (our convention)
-        lines.[0].AdjustmentRatio |> shouldEqual -1.0f
+        lines |> Array.map (fun l -> l.End) |> shouldEqual [| 4 ; 5 |]
+        lines.[1].AdjustmentRatio |> shouldEqual -1.0f
 
     // 4. Penalty contributes to demerits
     [<Test>]
