@@ -248,3 +248,120 @@ module BasicTests =
             let minWidth = width - shrink
             // Allow small epsilon for floating-point comparison
             (minWidth <= lineWidth + 1e-5f) |> shouldEqual true
+
+    [<Test>]
+    let ``Shrink tolerance cannot make negative shrink expand a natural fit`` () =
+        let items =
+            [|
+                Items.box 10.f
+                Glue (Items.defaultGlue -3.f)
+                Items.box 2.f
+                Items.penalty 2.f 50.f true
+                Items.box 1.f
+            |]
+
+        LineBreaker.breakLines (LineBreakOptions.DefaultMonospace 10.f) items
+        |> Array.map (fun line -> line.End, line.AdjustmentRatio)
+        |> shouldEqual [| 5, 0.f |]
+
+    [<Test>]
+    let ``A fully compressed line can round to the target width`` () =
+        let items = [| Items.box 10.1f ; Glue (Items.defaultGlue 1.5f) ; Items.box 68.9f |]
+
+        LineBreaker.breakLines (LineBreakOptions.Default 80.f) items
+        |> Array.map (fun l -> l.End, l.AdjustmentRatio)
+        |> shouldEqual [| 3, -1.f |]
+
+    [<TestCase(80.f, 1.1f)>]
+    [<TestCase(62.5f, 0.3f)>]
+    [<TestCase(10.4f, 1.f)>]
+    let ``A fractional space cannot prevent a full width box fitting on its own`` (width : float32, space : float32) =
+        let items =
+            Array.init
+                199
+                (fun i ->
+                    if i % 2 = 0 then
+                        Items.box width
+                    else
+                        Items.glue space 0.f 0.f
+                )
+
+        let lines = LineBreaker.breakLines (LineBreakOptions.Default width) items
+
+        lines
+        |> Array.map (fun line -> line.End, line.AdjustmentRatio)
+        |> shouldEqual (Array.init 100 (fun i -> min items.Length (2 * i + 2), 0.f))
+
+    [<Test>]
+    let ``Measurements that round to the target width are exact fits`` () =
+        let items = [| Items.box 10.1f ; Items.glue 1.f 0.f 0.f ; Items.box 68.9f |]
+
+        LineBreaker.breakLines (LineBreakOptions.Default 80.f) items
+        |> Array.map (fun l -> l.End, l.AdjustmentRatio)
+        |> shouldEqual [| 3, 0.f |]
+
+    [<Test>]
+    let ``Pruning allows the same shrink tolerance as feasibility`` () =
+        let items =
+            [|
+                Items.box 32.4f
+                Items.glue 6.3f 0.f 6.f
+                Items.box 67.3f
+                Items.penalty 1.f 50.f true
+                Items.box 0.f
+            |]
+
+        LineBreaker.breakLines (LineBreakOptions.Default 100.f) items
+        |> Array.map (fun l -> l.End, l.AdjustmentRatio)
+        |> shouldEqual [| 5, -1.f |]
+
+    [<Test>]
+    let ``Full stretch at target precision stays in the same fitness class`` () =
+        let items =
+            [|
+                Items.box 10.4f
+                Items.glue 1.f 0.5f 0.f
+                Items.box 68.1f
+                Items.penalty 0.f 0.f false
+                Items.penalty 0.5f 100.f true
+                Items.box 80.f
+            |]
+
+        LineBreaker.breakLines (LineBreakOptions.Default 80.f) items
+        |> Array.map (fun l -> l.End, l.AdjustmentRatio)
+        |> shouldEqual [| 4, 1.f ; 6, 0.f |]
+
+    [<Test>]
+    let ``Half stretch and half shrink round at the target resolution`` () =
+        let check second expected =
+            let items = [| Items.box 10.4f ; Items.glue 1.f 0.5f 0.5f ; Items.box second |]
+
+            LineBreaker.breakLines (LineBreakOptions.Default 80.f) items
+            |> Array.map (fun line -> line.AdjustmentRatio)
+            |> shouldEqual [| expected |]
+
+        check 68.35f 0.5f
+        check 68.85f -0.5f
+
+    [<Test>]
+    let ``A tiny stretch cannot make a large ratio look like full stretch`` () =
+        let options = LineBreakOptions.DefaultWithRightSkip 1.f 2e-8f
+        let lines = LineBreaker.breakLines options [| Items.box 0.999999f |]
+        lines.[0].AdjustmentRatio |> shouldEqual ((1.f - 0.999999f) / 2e-8f)
+
+    [<Test>]
+    let ``A large earlier shrink cannot eliminate an exact compressed line`` () =
+        let items =
+            [|
+                Items.box 10.3f
+                Items.glue 0.f 0.f 1e11f
+                Items.forcedBreak ()
+                Items.box 10.3f
+                Items.glue 0.f 0.f 1.f
+                Items.penalty 2.f 50.f true
+                Items.box 1.f
+            |]
+
+        LineBreaker.breakLines (LineBreakOptions.Default 10.3f) items
+        |> Array.map (fun l -> l.End)
+        |> shouldEqual [| 3 ; 7 |]

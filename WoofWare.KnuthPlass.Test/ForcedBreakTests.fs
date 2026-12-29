@@ -6,6 +6,30 @@ open FsUnitTyped
 
 [<TestFixture>]
 module ForcedBreakTests =
+
+    [<TestCase(false)>]
+    [<TestCase(true)>]
+    let ``A forbidden final penalty cannot add discretionary width`` (explicitEnd : bool) =
+        let items =
+            [|
+                Items.box 10.f
+                Items.penalty 1.f infinityf true
+                if explicitEnd then
+                    Items.forcedBreak ()
+            |]
+
+        LineBreaker.breakLines (LineBreakOptions.Default 10.f) items
+        |> Array.map (fun line -> line.AdjustmentRatio)
+        |> shouldEqual [| 0.f |]
+
+    [<Test>]
+    let ``A final forced penalty contributes its width`` () =
+        let items = [| Items.box 9.f ; Items.penalty 1.f -infinityf false |]
+
+        LineBreaker.breakLines (LineBreakOptions.Default 10.f) items
+        |> Array.map (fun line -> line.AdjustmentRatio)
+        |> shouldEqual [| 0.f |]
+
     [<Test>]
     let ``Forced break splits lines`` () =
         let items =
