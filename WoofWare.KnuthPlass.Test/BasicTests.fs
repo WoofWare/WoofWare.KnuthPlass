@@ -6,6 +6,38 @@ open FsUnitTyped
 
 [<TestFixture>]
 module BasicTests =
+
+    [<Test>]
+    let ``Unavoidable overflow stays local to the oversized words`` () =
+        let words = [ "abcde" ; "abcdef" ; "abcdef" ; "xyz" ; "abcdef" ; "123" ]
+
+        Text.format
+            (LineBreakOptions.DefaultMonospace 5.f)
+            Text.defaultWordWidth
+            Items.monospaceGlue
+            Hyphenation.DEFAULT_PENALTY
+            TestHelpers.noHyphenation
+            (String.concat " " words)
+        |> shouldEqual (String.concat System.Environment.NewLine words)
+
+    [<Test>]
+    let ``Rescue makes progress across a run of oversized words`` () =
+        let count = 512
+
+        let items =
+            Array.init
+                (count * 2 - 1)
+                (fun i ->
+                    if i % 2 = 0 then
+                        Items.box 6.f
+                    else
+                        Glue Items.monospaceGlue
+                )
+
+        LineBreaker.breakLines (LineBreakOptions.DefaultMonospace 5.f) items
+        |> Array.map (fun line -> line.End)
+        |> shouldEqual (Array.init count (fun i -> min items.Length (2 * i + 2)))
+
     [<Test>]
     let ``Single word fits on one line`` () =
         let items = [| Items.box 50.0f |]
@@ -365,3 +397,124 @@ module BasicTests =
         LineBreaker.breakLines (LineBreakOptions.Default 10.3f) items
         |> Array.map (fun l -> l.End)
         |> shouldEqual [| 3 ; 7 |]
+
+    [<Test>]
+    let ``A shorter extension beats an overfull discretionary hyphen`` () =
+        let items =
+            [|
+                Items.box 6.f
+                Items.penalty 2.f 50.f true
+                Items.box 1.f
+                Items.forcedBreak ()
+            |]
+
+        LineBreaker.breakLines (LineBreakOptions.Default 5.f) items
+        |> Array.map (fun l -> l.End)
+        |> shouldEqual [| 4 |]
+
+    [<Test>]
+    let ``Rescue ranks retained boxes and respects later fitting endpoints`` () =
+        let hard = Items.forcedBreak ()
+        let space = Items.glue 1.f 0.f 0.f
+
+        let ends items =
+            LineBreaker.breakLines (LineBreakOptions.Default 5.f) items
+            |> Array.map (fun l -> l.End)
+
+        ends [| space ; Items.penalty 0.f 0.f false ; Items.box 6.f |]
+        |> shouldEqual [| 3 |]
+
+        ends
+            [|
+                Items.box 4.1f
+                hard
+                Items.box 5.f
+                Items.penalty 1.f 0.f false
+                Items.box 0.f
+                hard
+            |]
+        |> shouldEqual [| 2 ; 6 |]
+
+        ends
+            [|
+                Items.box 6.f
+                Items.glue 0.f 0.f 0.f
+                Items.box 1.f
+                Items.penalty -2.f -infinityf false
+                Items.box 4.f
+            |]
+        |> shouldEqual [| 4 ; 5 |]
+
+    [<Test>]
+    let ``Equally overfull continuations prefer the cheaper prefix`` () =
+        let space = Glue Items.monospaceGlue
+
+        let items =
+            [|
+                Items.box 1.f
+                space
+                Items.box 1.f
+                space
+                Items.box 2.f
+                space
+                Items.box 7.f
+                Items.glue 0.f infinityf 0.f
+                Items.forcedBreak ()
+            |]
+
+        LineBreaker.breakLines (LineBreakOptions.DefaultMonospace 5.f) items
+        |> Array.map (fun line -> line.End)
+        |> shouldEqual [| 4 ; 6 ; 9 |]
+
+    [<Test>]
+    let ``A costly hyphen must improve unavoidable overflow`` () =
+        let afterFive _ =
+            FilteredPriorities.unfiltered [| 0uy ; 0uy ; 0uy ; 0uy ; 1uy |]
+
+        Text.format
+            (LineBreakOptions.DefaultMonospace 5.f)
+            Text.defaultWordWidth
+            Items.monospaceGlue
+            9999.f
+            afterFive
+            "abcdef"
+        |> shouldEqual "abcdef"
+
+    [<Test>]
+    let ``Retiring equivalent predecessors cannot remove the last rescue`` () =
+        let optional = Items.penalty 0.f 0.f false
+        let items = [| optional ; optional ; Items.box 1.f |]
+        let lines = LineBreaker.breakLines (LineBreakOptions.Default -1.f) items
+        (Array.last lines).End |> shouldEqual items.Length
+
+    [<Test>]
+    let ``An already rejected breakpoint cannot suppress its own rescue`` () =
+        let items =
+            [|
+                Items.box 2.f
+                Items.penalty 0.f infinityf false
+                Items.glue 1.0000015f 0.f 1.f
+                Items.box 3.f
+                Items.glue 1.f 0.f 0.f
+                Items.box 5.f
+            |]
+
+        LineBreaker.breakLines (LineBreakOptions.Default 5.f) items
+        |> Array.map (fun line -> line.End)
+        |> shouldEqual [| 5 ; 6 |]
+
+    [<Test>]
+    let ``An empty trailing line cannot justify deferring a rescue`` () =
+        let items =
+            [|
+                Items.box 6.f
+                Items.penalty 2.f 50.f true
+                Items.box 1.f
+                Items.glue 3.f 0.f 0.f
+                Items.glue 0.f infinityf 0.f
+                Items.forcedBreak ()
+            |]
+
+        LineBreaker.breakLines (LineBreakOptions.Default 5.f) items
+        |> Array.map (fun line -> line.End)
+        |> shouldEqual [| 2 ; 6 |]

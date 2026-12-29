@@ -253,7 +253,7 @@ module LineBreaker =
     // possible line. Minimise both expressions separately over *legal*
     // endpoints. Subtract the corresponding prefix only after taking
     // each minimum, so opposite signed adjustments can still cancel.
-    let private futureWidths (items : Item[]) (sums : CumulativeSums) compression =
+    let private futureWidths (items : Item[]) (sums : CumulativeSums) compression eligible =
         let n = items.Length
         let bounds = Array.zeroCreate (n + 1)
         let mutable natural = infinity
@@ -261,7 +261,7 @@ module LineBreaker =
         let mutable shrinkCount = 0
 
         for j = n downto 1 do
-            if isValidBreakpoint items j then
+            if isValidBreakpoint items j && eligible j then
                 let past, extra =
                     match items.[j - 1] with
                     | Glue _ -> j - 1, 0.0
@@ -365,7 +365,7 @@ module LineBreaker =
 
         {
             Sums = sums
-            FutureWidths = futureWidths items sums maxCompression
+            FutureWidths = futureWidths items sums maxCompression (fun _ -> true)
             ForcedBreakAhead = forcedBreakAhead
             EffectiveStart = effectiveStart
         }
@@ -472,13 +472,9 @@ module LineBreaker =
     /// - Pass 1 (isFinalPass=false): Normal tolerance check, deactivate nodes that can't fit
     /// - Pass 2 (isFinalPass=true): Same tolerance, but with "artificial demerits" guard
     ///
-    /// The artificial demerits guard (tex.web:16815-16831) prevents losing the last active node
-    /// on the final pass. When about to deactivate the ONLY remaining active node, it instead:
-    /// - Suppresses the deactivation (keeps the node active)
-    /// - Records a break with demerits = 0 in the pending slot
-    ///
-    /// This ensures the algorithm always produces output on the final pass, even if it
-    /// requires overfull or severely underfull lines.
+    /// On the final pass, prefer a high-badness fitting line over overflow.
+    /// When every predecessor would be lost, take the least overfull line
+    /// and continue from the new break. Its predecessor cannot fit later.
     ///
     /// Note on hyphenation: TeX has a pre-tolerance pass that runs without hyphenation,
     /// only enabling it if that fails. Since hyphenation is handled externally to this
@@ -494,8 +490,6 @@ module LineBreaker =
         trace (fun () -> $"=== Starting tryBreakLines: isFinalPass=%b{isFinalPass} ===")
         let n = items.Length
         let sums = precomputed.Sums
-        // Include the current legal endpoint when pruning. In particular,
-        // an underfull line above tolerance is still a viable rescue.
         let bounds = precomputed.FutureWidths
         let forcedBreakAhead = precomputed.ForcedBreakAhead
         let effectiveStart = precomputed.EffectiveStart
@@ -652,29 +646,6 @@ module LineBreaker =
             activeEntries.[activeHead].Prev <- activeHead
             activeWidth <- WidthTriple.zero
 
-        /// Check if an entry is the only ActiveNode in the active list (not counting delta entries).
-        /// This is used for TeX's artificial demerits guard (tex.web:16815-16831).
-        let isOnlyActiveNode (entryIdx : int) : bool =
-            let inline isDelta idx =
-                match activeEntries.[idx].Kind with
-                | Delta _ -> true
-                | _ -> false
-
-            // Walk backwards from entryIdx, skipping Delta entries
-            let mutable prev = activeEntries.[entryIdx].Prev
-
-            while prev <> activeHead && isDelta prev do
-                prev <- activeEntries.[prev].Prev
-
-            // Walk forwards from entryIdx, skipping Delta entries
-            let mutable next = activeEntries.[entryIdx].Next
-
-            while next <> activeHead && isDelta next do
-                next <- activeEntries.[next].Next
-
-            // It's the only active node if prev is sentinel and next is sentinel
-            prev = activeHead && next = activeHead
-
         // Seed the active list with the start node
         appendActiveEntryForNode 0 0
 
@@ -752,6 +723,34 @@ module LineBreaker =
         // This ensures non-overfull paths aren't completely lost due to tolerance filtering.
         let mutable rescueCandidate : PendingCandidate voption = ValueNone
 
+        let moreContent =
+            if not isFinalPass then
+                Array.empty
+            else
+                let hasBox = Array.zeroCreate<bool> (n + 1)
+
+                for j = n - 1 downto 0 do
+                    hasBox.[j] <-
+                        match items.[j] with
+                        | Box _ -> true
+                        | Penalty p when Single.IsNegativeInfinity p.Cost -> false
+                        | _ -> hasBox.[j + 1]
+
+                hasBox
+
+        // Compare only endpoints which could actually be rescued. An
+        // optional break before trailing discardables would leave an empty
+        // line. A mandatory break always remains available.
+        let rescueTails =
+            if isFinalPass then
+                futureWidths
+                    items
+                    sums
+                    1.0
+                    (fun j -> moreContent.[j] || fst (getPenaltyAt items j) = Single.NegativeInfinity)
+            else
+                Array.empty
+
         for i in 1..n do
             newlyCreatedNodes.Clear ()
             nodesToDeactivate.Clear ()
@@ -771,6 +770,12 @@ module LineBreaker =
 
                 let mutable entryIdx = activeEntries.[activeHead].Next
                 let mutable curActiveWidth = activeWidth
+                let mutable activeCount = 0
+                let mutable leastOverflow = infinity
+                let mutable overfullNode = -1
+                let mutable bestLaterOverflow = infinity
+                let mutable bestLaterDemerits = infinity
+                let mutable bestLaterEntry = -1
 
                 while entryIdx <> activeHead do
                     match activeEntries.[entryIdx].Kind with
@@ -784,7 +789,21 @@ module LineBreaker =
                         let prevNode = nodes.[prevNodeIdx]
                         let prevPos = prevNode.Position
 
-                        let ratioResult, actualWidth, _ = computeRatioFromTriple curActiveWidth prevPos i
+                        activeCount <- activeCount + 1
+
+                        let ratioResult, actualWidth, shrink =
+                            computeRatioFromTriple curActiveWidth prevPos i
+
+                        if isFinalPass then
+                            let overflow = actualWidth - max 0.0 shrink - float options.LineWidth
+
+                            if
+                                overfullNode = -1
+                                || overflow < leastOverflow
+                                || (overflow = leastOverflow && prevNode.Demerits < nodes.[overfullNode].Demerits)
+                            then
+                                leastOverflow <- overflow
+                                overfullNode <- prevNodeIdx
 
                         let effStart = effectiveStart.[prevPos]
 
@@ -797,13 +816,27 @@ module LineBreaker =
                             if effStart >= i then
                                 0.0
                             else
-                                minimumWidth sums maxCompression effStart bounds.[i - 1]
+                                // The current endpoint has already been scored.
+                                minimumWidth sums maxCompression effStart bounds.[i]
 
-                        let forcedBreakInTail = forcedBreakAhead.[prevPos]
+                        let forcedBreakInTail = not isFinalPass && forcedBreakAhead.[prevPos]
 
                         let noFutureFit =
                             minPossibleWidth > float options.LineWidth
                             && not (fitsExactly options.LineWidth minPossibleWidth)
+
+                        if isFinalPass && noFutureFit && not isForced then
+                            let laterWidth = minimumWidth sums 1.0 effStart rescueTails.[i]
+                            let excess = laterWidth - float options.LineWidth
+
+                            if
+                                bestLaterEntry = -1
+                                || excess < bestLaterOverflow
+                                || (excess = bestLaterOverflow && prevNode.Demerits < bestLaterDemerits)
+                            then
+                                bestLaterDemerits <- prevNode.Demerits
+                                bestLaterEntry <- currentEntryIdx
+                                bestLaterOverflow <- excess
 
                         trace (fun () ->
                             let ratioStr =
@@ -865,42 +898,7 @@ module LineBreaker =
                             trace (fun () -> "    INFEASIBLE (ValueNone): no shrink available")
 
                             if noFutureFit && not forcedBreakInTail then
-                                // This node can never fit and there's no forced break ahead where it
-                                // might be rescued. Consider deactivating it.
-                                // TeX's artificial demerits guard (tex.web:16815-16831):
-                                // On the final pass, when about to deactivate the ONLY remaining active node,
-                                // suppress the deactivation and record a break with demerits = 0.
-                                // This ensures at least one path survives to the paragraph end.
-                                if isFinalPass && isOnlyActiveNode currentEntryIdx then
-                                    // Use ratio = -infinity for no-shrink case, fitness = Tight
-                                    let artificialRatio = Single.NegativeInfinity
-                                    let fitness = FitnessClass.Tight
-                                    let fitnessIdx = int<FitnessClass> fitness
-
-                                    // Artificial demerits: line demerits = 0, but carry forward parent's total
-                                    let artificialDemerits = prevNode.Demerits
-
-                                    trace (fun () ->
-                                        $"    ARTIFICIAL DEMERITS (ValueNone): suppressing deactivation, recording d=%.2f{artificialDemerits}"
-                                    )
-
-                                    let shouldUpdate =
-                                        match pendingNodes.[fitnessIdx] with
-                                        | None -> true
-                                        | Some existing -> artificialDemerits < existing.Demerits
-
-                                    if shouldUpdate then
-                                        pendingNodes.[fitnessIdx] <-
-                                            Some
-                                                {
-                                                    PrevNodeIdx = prevNodeIdx
-                                                    Ratio = artificialRatio
-                                                    Demerits = artificialDemerits
-                                                }
-                                // DON'T deactivate - keep the node active
-                                else
-                                    nodesToDeactivate.Add currentEntryIdx |> ignore
-                        // else: noFutureFit is false or forcedBreakInTail is true - keep the node active
+                                nodesToDeactivate.Add currentEntryIdx |> ignore
                         | ValueSome ratio ->
                             // Ratio doesn't meet feasibility conditions (overfull or badness > tolerance)
                             let isNonOverfull = ratio >= minimumRatio
@@ -943,40 +941,8 @@ module LineBreaker =
                                                 Demerits = candidateDemerits
                                             }
 
-                            // Consider deactivating if the line can never fit and there's no forced break ahead
-                            if noFutureFit && not isForced && not forcedBreakInTail then
-                                // TeX's artificial demerits guard (tex.web:16815-16831):
-                                // On the final pass, when about to deactivate the ONLY remaining active node,
-                                // suppress the deactivation and record a break with demerits = 0.
-                                // This ensures at least one path survives even when all breaks are infeasible.
-                                if isFinalPass && isOnlyActiveNode currentEntryIdx then
-                                    let fitness = fitnessClass ratio
-                                    let fitnessIdx = int<FitnessClass> fitness
-
-                                    // Artificial demerits: line demerits = 0, but carry forward parent's total
-                                    let artificialDemerits = prevNode.Demerits
-
-                                    trace (fun () ->
-                                        $"    ARTIFICIAL DEMERITS: recording d=%.2f{artificialDemerits} with ratio=%.4f{ratio}"
-                                    )
-
-                                    let shouldUpdate =
-                                        match pendingNodes.[fitnessIdx] with
-                                        | None -> true
-                                        | Some existing -> artificialDemerits < existing.Demerits
-
-                                    if shouldUpdate then
-                                        pendingNodes.[fitnessIdx] <-
-                                            Some
-                                                {
-                                                    PrevNodeIdx = prevNodeIdx
-                                                    Ratio = ratio
-                                                    Demerits = artificialDemerits
-                                                }
-                                // DON'T deactivate - keep the node active
-                                else
-                                    nodesToDeactivate.Add currentEntryIdx |> ignore
-                    // else: node is kept active (could fit later, or there's a forced break ahead)
+                            if noFutureFit && not isNonOverfull && not forcedBreakInTail then
+                                nodesToDeactivate.Add currentEntryIdx |> ignore
                     | ActiveEntryKind.Sentinel -> entryIdx <- activeEntries.[entryIdx].Next
 
                 // On pass 2, if no feasible break was found but we have a non-overfull rescue candidate,
@@ -1001,122 +967,28 @@ module LineBreaker =
                             let fitness = fitnessClass candidate.Ratio
                             let fitnessIdx = int<FitnessClass> fitness
                             pendingNodes.[fitnessIdx] <- Some candidate
+                        | ValueNone when isForced || nodesToDeactivate.Count = activeCount ->
+                            // A costly optional hyphen must actually improve the line.
+                            let breakNow =
+                                leastOverflow < bestLaterOverflow
+                                || (leastOverflow = bestLaterOverflow && penaltyCost <= 0.f)
+
+                            if isForced || (moreContent.[i] && breakNow) then
+                                // Carry the predecessor's cost forward only after
+                                // choosing the smallest unavoidable excess. Retire
+                                // dead predecessors, including the one we used.
+                                pendingNodes.[int<FitnessClass> FitnessClass.Tight] <-
+                                    Some
+                                        {
+                                            PrevNodeIdx = overfullNode
+                                            Ratio = Single.NegativeInfinity
+                                            Demerits = nodes.[overfullNode].Demerits
+                                        }
+                            else
+                                // Keep only the best deferred alternative. Neither an
+                                // unnecessary hyphen nor a trailing empty line helps.
+                                nodesToDeactivate.Remove bestLaterEntry |> ignore
                         | ValueNone -> ()
-
-                // TeX-style rescue for forced breaks (tex.web:16815-16831):
-                // If we're at a forced break on the final pass and NO feasible path was found,
-                // we MUST create a rescue break. Otherwise the algorithm would fail.
-                // This must run BEFORE deactivations so we can find active nodes to rescue from.
-                if isFinalPass && isForced then
-                    let anyFeasibleFound =
-                        pendingNodes
-                        |> Array.exists (
-                            function
-                            | Some _ -> true
-                            | None -> false
-                        )
-
-                    if not anyFeasibleFound then
-                        trace (fun () -> "    FORCED BREAK RESCUE: no feasible path found, creating rescue break")
-
-                        // Find the active node with lowest accumulated demerits.
-                        // This node provides the "best" infeasible path to complete the paragraph.
-                        let mutable bestNodeIdx = -1
-                        let mutable bestDemerits = Double.PositiveInfinity
-                        let mutable rescueEntry = activeEntries.[activeHead].Next
-
-                        while rescueEntry <> activeHead do
-                            match activeEntries.[rescueEntry].Kind with
-                            | ActiveEntryKind.ActiveNode nodeIdx ->
-                                if nodes.[nodeIdx].Demerits < bestDemerits then
-                                    bestDemerits <- nodes.[nodeIdx].Demerits
-                                    bestNodeIdx <- nodeIdx
-
-                                rescueEntry <- activeEntries.[rescueEntry].Next
-                            | _ -> rescueEntry <- activeEntries.[rescueEntry].Next
-
-                        if bestNodeIdx <> -1 then
-                            let fitness = FitnessClass.Tight
-                            let fitnessIdx = int<FitnessClass> fitness
-
-                            trace (fun () ->
-                                $"    RESCUE: creating break from node %d{bestNodeIdx} with demerits %.2f{bestDemerits}"
-                            )
-
-                            pendingNodes.[fitnessIdx] <-
-                                Some
-                                    {
-                                        PrevNodeIdx = bestNodeIdx
-                                        Ratio = Single.NegativeInfinity
-                                        Demerits = bestDemerits
-                                    }
-
-                // Final pass guard: prevent deactivating ALL active nodes.
-                // The isOnlyActiveNode check during iteration can fail when multiple nodes
-                // are all infeasible at the same position - each thinks others are still active,
-                // but all get scheduled for deactivation. This guard catches that case.
-                if isFinalPass && nodesToDeactivate.Count > 0 then
-                    // Count actual active nodes (excluding delta entries)
-                    let mutable activeNodeCount = 0
-                    let mutable scanEntry = activeEntries.[activeHead].Next
-
-                    while scanEntry <> activeHead do
-                        match activeEntries.[scanEntry].Kind with
-                        | ActiveEntryKind.ActiveNode _ -> activeNodeCount <- activeNodeCount + 1
-                        | _ -> ()
-
-                        scanEntry <- activeEntries.[scanEntry].Next
-
-                    // If we're about to deactivate ALL active nodes, rescue one
-                    if nodesToDeactivate.Count >= activeNodeCount && activeNodeCount > 0 then
-                        // Find the entry with the lowest accumulated demerits
-                        let mutable bestEntry = -1
-                        let mutable bestDemerits = Double.PositiveInfinity
-
-                        for entry in nodesToDeactivate do
-                            match activeEntries.[entry].Kind with
-                            | ActiveEntryKind.ActiveNode nodeIdx ->
-                                let d = nodes.[nodeIdx].Demerits
-
-                                if d < bestDemerits then
-                                    bestDemerits <- d
-                                    bestEntry <- entry
-                            | _ -> ()
-
-                        if bestEntry <> -1 then
-                            trace (fun () ->
-                                $"  FINAL PASS GUARD: preventing deactivation of all %d{activeNodeCount} nodes, keeping entry with demerits=%.2f{bestDemerits}"
-                            )
-
-                            nodesToDeactivate.Remove bestEntry |> ignore
-
-                            // Apply artificial demerits rescue if no feasible path found
-                            let anyFeasibleFound =
-                                pendingNodes
-                                |> Array.exists (
-                                    function
-                                    | Some _ -> true
-                                    | None -> false
-                                )
-
-                            if not anyFeasibleFound then
-                                match activeEntries.[bestEntry].Kind with
-                                | ActiveEntryKind.ActiveNode nodeIdx ->
-                                    // Artificial demerits: line demerits = 0, but carry forward parent's total
-                                    let artificialDemerits = nodes.[nodeIdx].Demerits
-
-                                    trace (fun () ->
-                                        $"  ARTIFICIAL DEMERITS (final pass guard): recording d=%.2f{artificialDemerits} from node %d{nodeIdx}"
-                                    )
-
-                                    pendingNodes.[int<FitnessClass> FitnessClass.Tight] <-
-                                        Some
-                                            {
-                                                PrevNodeIdx = nodeIdx
-                                                Ratio = Single.NegativeInfinity
-                                                Demerits = artificialDemerits
-                                            }
-                                | _ -> ()
 
                 // A run of discardables can offer a breakpoint at each
                 // penalty. Keep the cheaper prefix for each equivalent
