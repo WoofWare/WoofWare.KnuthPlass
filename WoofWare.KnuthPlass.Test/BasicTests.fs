@@ -330,3 +330,38 @@ module BasicTests =
         LineBreaker.breakLines (LineBreakOptions.Default 80.f) items
         |> Array.map (fun l -> l.End, l.AdjustmentRatio)
         |> shouldEqual [| 4, 1.f ; 6, 0.f |]
+
+    [<Test>]
+    let ``Half stretch and half shrink round at the target resolution`` () =
+        let check second expected =
+            let items = [| Items.box 10.4f ; Items.glue 1.f 0.5f 0.5f ; Items.box second |]
+
+            LineBreaker.breakLines (LineBreakOptions.Default 80.f) items
+            |> Array.map (fun line -> line.AdjustmentRatio)
+            |> shouldEqual [| expected |]
+
+        check 68.35f 0.5f
+        check 68.85f -0.5f
+
+    [<Test>]
+    let ``A tiny stretch cannot make a large ratio look like full stretch`` () =
+        let options = LineBreakOptions.DefaultWithRightSkip 1.f 2e-8f
+        let lines = LineBreaker.breakLines options [| Items.box 0.999999f |]
+        lines.[0].AdjustmentRatio |> shouldEqual ((1.f - 0.999999f) / 2e-8f)
+
+    [<Test>]
+    let ``A large earlier shrink cannot eliminate an exact compressed line`` () =
+        let items =
+            [|
+                Items.box 10.3f
+                Items.glue 0.f 0.f 1e11f
+                Items.forcedBreak ()
+                Items.box 10.3f
+                Items.glue 0.f 0.f 1.f
+                Items.penalty 2.f 50.f true
+                Items.box 1.f
+            |]
+
+        LineBreaker.breakLines (LineBreakOptions.Default 10.3f) items
+        |> Array.map (fun l -> l.End)
+        |> shouldEqual [| 3 ; 7 |]
