@@ -740,19 +740,14 @@ module PropertyTests =
 
         demerits
 
-    /// Enumerate all legal breakings of an item array (for small inputs only).
+    /// Enumerate all feasible breakings of an item array (for small inputs only).
     /// Returns list of (breakPositions, totalDemerits) pairs.
-    let private enumerateAllLegalBreakings (items : Item[]) (options : LineBreakOptions) : (int list * float32) list =
+    let private enumerateFeasible measure (items : Item[]) (options : LineBreakOptions) : (int list * float32) list =
         let n = items.Length
 
-        if n = 0 then
-            [ ([ 0 ], 0.0f) ]
-        else
-
-        let sums = computeCumulativeSums items
-
         // Compute demerits for a complete breaking, matching the algorithm's calculation
-        let computePathDemerits (path : int list) : float32 =
+        let computePathDemerits (path : int list) =
+            let mutable feasible = true
             let pairs = path |> List.pairwise |> List.toArray
             let mutable totalDemerits = 0.0f
             let mutable prevFitness = 1 // Normal
@@ -762,7 +757,7 @@ module PropertyTests =
                 let (startPos, endPos) = pairs.[i]
                 let isLastLine = (i = pairs.Length - 1)
 
-                let width, stretch, shrink = computeLineMetrics items sums startPos endPos
+                let width, stretch, shrink = measure startPos endPos
 
                 let diff = options.LineWidth - width
                 // Include RightSkip.Stretch to match the algorithm's behavior
@@ -782,6 +777,9 @@ module PropertyTests =
                         // No shrink and overfull - use a very negative ratio
                         -noStretchRatio
 
+                if ratio < -1.f - 1e-6f || badnessOf ratio > options.Tolerance then
+                    feasible <- false
+
                 let currFitness = fitnessClassOf ratio
                 let penaltyCost, currIsFlagged = getPenaltyAt items endPos
 
@@ -800,15 +798,17 @@ module PropertyTests =
                 prevFitness <- currFitness
                 prevWasFlagged <- currIsFlagged
 
-            totalDemerits
+            if feasible then Some totalDemerits else None
 
         // Simple recursive enumeration
         let rec enumerate (currentPos : int) (path : int list) : (int list * float32) list =
             if currentPos >= n then
                 // End of paragraph - return this path
                 let fullPath = List.rev (n :: path)
-                let demerits = computePathDemerits fullPath
-                [ (fullPath, demerits) ]
+
+                match computePathDemerits fullPath with
+                | Some cost -> [ fullPath, cost ]
+                | None -> []
             else
                 // Try all possible next break positions
                 [
@@ -842,123 +842,103 @@ module PropertyTests =
             return spec, lineWidth
         }
 
-    /// Compute demerits for a complete breaking using the full formula
-    let private computeBreakingDemerits (items : Item[]) (options : LineBreakOptions) (breaks : int list) : float32 =
-        let sums = computeCumulativeSums items
-        let pairs = breaks |> List.pairwise |> List.toArray
-        let mutable totalDemerits = 0.0f
-        let mutable prevFitness = 1 // Normal
-        let mutable prevWasFlagged = false
+    // Score only complete paths which fit the requested tolerance. A cheaper
+    // infeasible path must never satisfy the optimality check.
+    let private checkBest measure (items : Item[]) (options : LineBreakOptions) =
+        let feasible = enumerateFeasible measure items options
 
-        for i in 0 .. pairs.Length - 1 do
-            let (startPos, endPos) = pairs.[i]
-            let isLastLine = (i = pairs.Length - 1)
+        match feasible with
+        | [] -> ()
+        | _ ->
+            let result = LineBreaker.breakLines options items
+            let breaks = 0 :: (result |> Array.map (fun line -> line.End) |> Array.toList)
+            let actual = feasible |> List.tryFind (fun (path, _) -> path = breaks)
 
-            let width, stretch, shrink = computeLineMetrics items sums startPos endPos
+            match actual with
+            | None -> failwithf "Selected infeasible path %A for %A with %A" breaks items options
+            | Some (_, cost) ->
+                let _, minimum = feasible |> List.minBy snd
+                let epsilon = 1e-5f * max 1.f (abs minimum)
 
-            let diff = options.LineWidth - width
-            // Include RightSkip.Stretch to match the algorithm's behavior
-            let totalStretch = stretch + options.RightSkip.Stretch
+                if cost > minimum + epsilon then
+                    failwithf "Path %A costs %g, minimum %g for %A with %A" breaks cost minimum items options
 
-            let ratio =
-                if abs diff < 1e-6f then
-                    0.0f
-                elif diff > 0.0f then
-                    if totalStretch > 1e-9f then
-                        diff / totalStretch
-                    else
-                        noStretchRatio
-                elif shrink > 1e-9f then
-                    diff / shrink
-                else
-                    -noStretchRatio
+        feasible
 
-            let currFitness = fitnessClassOf ratio
-            let penaltyCost, currIsFlagged = getPenaltyAt items endPos
-
-            let lineDemerits =
-                computeFullDemerits
-                    options
-                    ratio
-                    penaltyCost
-                    prevFitness
-                    currFitness
-                    prevWasFlagged
-                    currIsFlagged
-                    isLastLine
-
-            totalDemerits <- totalDemerits + lineDemerits
-            prevFitness <- currFitness
-            prevWasFlagged <- currIsFlagged
-
-        totalDemerits
-
-    /// Check if a breaking is feasible (all lines have r >= -1 AND badness(r) <= tolerance)
-    let private isBreakingFeasible (items : Item[]) (options : LineBreakOptions) (breaks : int list) : bool =
-        let sums = computeCumulativeSums items
-        let pairs = breaks |> List.pairwise
-
-        pairs
-        |> List.forall (fun (startPos, endPos) ->
-            let width, stretch, shrink = computeLineMetrics items sums startPos endPos
-            let diff = options.LineWidth - width
-            // Include RightSkip.Stretch to match the algorithm's behavior
-            let totalStretch = stretch + options.RightSkip.Stretch
-
-            let ratio =
-                if abs diff < 1e-6f then
-                    0.0f
-                elif diff > 0.0f then
-                    if totalStretch > 1e-9f then
-                        diff / totalStretch
-                    else
-                        noStretchRatio
-                elif shrink > 1e-9f then
-                    diff / shrink
-                else
-                    -noStretchRatio
-
-            // Feasible if ratio >= -1 AND badness(ratio) <= tolerance (matches isLineFeasible and implementation)
-            ratio >= -1.0f - 1e-6f && badnessOf ratio <= options.Tolerance + 1e-6f
-        )
-
-    /// Property: Algorithm produces minimum demerits among all legal breakings
-    /// NOTE: This property only holds when a feasible solution exists. When all
-    /// possible breakings result in overfull lines, the algorithm uses "artificial
-    /// demerits" (TeX's rescue mechanism) which doesn't guarantee optimality.
     let optimalityProperty (spec : ParagraphSpec) (lineWidth : float32) : unit =
         let items = ParagraphSpec.compile spec
 
-        // Only test small inputs (exhaustive enumeration is expensive)
-        if items.Length > 15 then
-            ()
-        else
-            let options = LineBreakOptions.Default lineWidth
+        if items.Length <= 15 then
+            checkBest
+                (computeLineMetrics items (computeCumulativeSums items))
+                items
+                (LineBreakOptions.Default lineWidth)
+            |> ignore
 
-            // Enumerate all legal breakings
-            let allBreakings = enumerateAllLegalBreakings items options
+    // Single boxes and pairs always fit. Longer lines compete with them.
+    // End on a box so the final line has to earn its score too.
+    let private competingLayouts =
+        gen {
+            let! count = Gen.choose (3, 7)
+            let! widths = Gen.listOfLength count (Gen.choose (1, 4))
 
-            // Find breakings that are feasible (no overfull lines)
-            let feasibleBreakings =
-                allBreakings
-                |> List.filter (fun (breaks, _) -> isBreakingFeasible items options breaks)
+            let! separators =
+                Gen.listOfLength
+                    (count - 1)
+                    (gen {
+                        let! isSpace = Gen.elements [ true ; false ]
+                        let! cost = Gen.choose (-50, 100)
+                        let! flagged = Gen.elements [ true ; false ]
 
-            // Only check optimality when at least one feasible solution exists.
-            // When all solutions require overfull lines, the algorithm uses
-            // "artificial demerits" (TeX's rescue mechanism) and optimality is
-            // not guaranteed - the algorithm just produces SOME output.
-            if feasibleBreakings.Length > 0 then
-                let result = LineBreaker.breakLines options items
+                        return
+                            if isSpace then
+                                Items.glue 1.f 1.f 1.f
+                            else
+                                Items.penalty 1.f (float32 cost) flagged
+                    })
 
-                // Compute demerits for the algorithm's result using full formula
-                let resultBreaks = 0 :: (result |> Array.map (fun l -> l.End) |> Array.toList)
-                let resultDemerits = computeBreakingDemerits items options resultBreaks
+            return
+                [|
+                    yield Items.box (float32 widths.Head)
+                    for separator, width in List.zip separators widths.Tail do
+                        yield separator
+                        yield Items.box (float32 width)
+                |]
+        }
 
-                let minFeasibleDemerits = feasibleBreakings |> List.map snd |> List.min
-                // Algorithm result should be within a small tolerance of optimal
-                // (allowing for floating-point differences in demerits calculation)
-                let tolerance = max 1.0f (minFeasibleDemerits * 0.01f)
-                resultDemerits <= minFeasibleDemerits + tolerance |> shouldEqual true
+    [<Test>]
+    let ``Optimality among competing feasible paths`` () =
+        let mutable comparisons = 0
+
+        let property (items : Item[]) =
+            // Every line starts with a box here. Sum its contents directly,
+            // omitting the break glue and charging only a taken penalty.
+            let measure first past =
+                let mutable width, stretch, shrink = 0.f, 0.f, 0.f
+
+                for i = first to past - 1 do
+                    match items.[i] with
+                    | Box b -> width <- width + b.Width
+                    | Glue g when i < past - 1 ->
+                        width <- width + g.Width
+                        stretch <- stretch + g.Stretch
+                        shrink <- shrink + g.Shrink
+                    | Penalty p when i = past - 1 -> width <- width + p.Width
+                    | _ -> ()
+
+                width, stretch, shrink
+
+            let feasible =
+                checkBest measure items (LineBreakOptions.DefaultWithRightSkip 10.f 8.f)
+
+            feasible.Length |> shouldBeGreaterThan 1
+
+            if (feasible |> List.distinctBy snd |> List.length) > 1 then
+                Interlocked.Increment &comparisons |> ignore<int>
+
+        let prop = Prop.forAll (Arb.fromGen competingLayouts) property
+        Check.One (FsCheckConfig.config.WithMaxTest 1000, prop)
+        comparisons |> shouldBeGreaterThan 950
 
     [<Test>]
     let ``Optimality - algorithm produces minimum demerits among all legal breakings`` () =
