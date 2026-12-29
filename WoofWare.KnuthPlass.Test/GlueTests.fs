@@ -137,3 +137,20 @@ module GlueTests =
                     | Item.Box _ -> () // Valid: glue preceded by box
                     | other -> failwithf "Glue at position %d not preceded by box, but by %A" (breakIndex - 1) other
                 | _ -> ()
+
+    [<Test>]
+    let ``A second glue between exact fits disappears at the break`` () =
+        let space = Items.glue 1.f 0.f 0.f
+        let items = [| Items.box 10.f ; space ; space ; Items.box 10.f |]
+
+        LineBreaker.breakLines (LineBreakOptions.Default 10.f) items
+        |> Array.map (fun line -> line.End, line.AdjustmentRatio)
+        |> shouldEqual [| 2, 0.f ; 4, 0.f |]
+
+    [<Test>]
+    let ``Discard a lone trailing glue exactly once`` () =
+        let items = [| Items.box 10.f ; Items.forcedBreak () ; Items.glue 1.f 0.f 0.f |]
+
+        LineBreaker.breakLines (LineBreakOptions.DefaultMonospace 10.f) items
+        |> Array.map (fun line -> line.End, line.AdjustmentRatio)
+        |> shouldEqual [| 2, 0.f ; 3, 2.5f |]
