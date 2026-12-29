@@ -19,7 +19,11 @@ type private BreakNode =
 type private CumulativeSums =
     {
         Width : float[]
+        // Infinite glue is counted separately. Subtracting two infinite
+        // prefix sums would lose the finite stretch between them.
         Stretch : float[]
+        Fills : int[]
+        InfiniteShrink : int[]
         Shrink : float[]
     }
 
@@ -33,6 +37,9 @@ type internal WidthTriple =
 
 [<RequireQualifiedAccess>]
 module internal WidthTriple =
+    let finitePart (value : float32) =
+        if Single.IsPositiveInfinity value then 0.0 else float value
+
     let zero : WidthTriple =
         {
             Width = 0.0
@@ -65,8 +72,8 @@ module internal WidthTriple =
         | Glue glue ->
             {
                 Width = float glue.Width
-                Stretch = float glue.Stretch
-                Shrink = float glue.Shrink
+                Stretch = finitePart glue.Stretch
+                Shrink = finitePart glue.Shrink
             }
         | Penalty _ -> zero
 
@@ -87,7 +94,7 @@ type private ActiveEntry =
 type private PrecomputedState =
     {
         Sums : CumulativeSums
-        FutureWidths : struct (float * float)[]
+        FutureWidths : struct (float * float * int)[]
         ForcedBreakAhead : bool[]
     }
 
@@ -143,24 +150,37 @@ module LineBreaker =
         let n = items.Length
         let width = Array.zeroCreate (n + 1)
         let stretch = Array.zeroCreate (n + 1)
+        let fills = Array.zeroCreate (n + 1)
+        let infiniteShrink = Array.zeroCreate (n + 1)
         let shrink = Array.zeroCreate (n + 1)
 
         for i in 0 .. n - 1 do
             width.[i + 1] <- width.[i]
             stretch.[i + 1] <- stretch.[i]
+            fills.[i + 1] <- fills.[i]
+            infiniteShrink.[i + 1] <- infiniteShrink.[i]
             shrink.[i + 1] <- shrink.[i]
 
             match items.[i] with
             | Box b -> width.[i + 1] <- width.[i + 1] + float b.Width
             | Glue g ->
                 width.[i + 1] <- width.[i + 1] + float g.Width
-                stretch.[i + 1] <- stretch.[i + 1] + float g.Stretch
-                shrink.[i + 1] <- shrink.[i + 1] + float g.Shrink
+                stretch.[i + 1] <- stretch.[i + 1] + WidthTriple.finitePart g.Stretch
+
+                if Single.IsPositiveInfinity g.Stretch then
+                    fills.[i + 1] <- fills.[i + 1] + 1
+
+                shrink.[i + 1] <- shrink.[i + 1] + WidthTriple.finitePart g.Shrink
+
+                if Single.IsPositiveInfinity g.Shrink then
+                    infiniteShrink.[i + 1] <- infiniteShrink.[i + 1] + 1
             | Penalty _ -> ()
 
         {
             Width = width
             Stretch = stretch
+            Fills = fills
+            InfiniteShrink = infiniteShrink
             Shrink = shrink
         }
 
@@ -233,6 +253,7 @@ module LineBreaker =
         let bounds = Array.zeroCreate (n + 1)
         let mutable natural = infinity
         let mutable compressed = infinity
+        let mutable shrinkCount = 0
 
         for j = n downto 1 do
             if isValidBreakpoint items j then
@@ -258,19 +279,24 @@ module LineBreaker =
                     // A candidate cannot cross a mandatory break.
                     natural <- width
                     compressed <- shrunk
+                    // The mandatory endpoint is the furthest reachable one.
+                    shrinkCount <- sums.InfiniteShrink.[past]
                 else
                     natural <- min natural width
                     compressed <- min compressed shrunk
 
-            bounds.[j - 1] <- struct (natural, compressed)
+            bounds.[j - 1] <- struct (natural, compressed, shrinkCount)
 
         bounds
 
-    let private minimumWidth (sums : CumulativeSums) compression startIdx (struct (natural, compressed)) =
-        min
-            (natural - sums.Width.[startIdx])
-            (compressed
-             - upperCompressed compression sums.Width.[startIdx] sums.Shrink.[startIdx])
+    let private minimumWidth (sums : CumulativeSums) compression startIdx (struct (natural, compressed, shrinkCount)) =
+        if shrinkCount > sums.InfiniteShrink.[startIdx] then
+            -infinity
+        else
+            min
+                (natural - sums.Width.[startIdx])
+                (compressed
+                 - upperCompressed compression sums.Width.[startIdx] sums.Shrink.[startIdx])
 
     let private computePrecomputedState (items : Item[]) : PrecomputedState =
         let n = items.Length
@@ -328,6 +354,19 @@ module LineBreaker =
             ForcedBreakAhead = forcedBreakAhead
         }
 
+    // Include only fills strictly inside the retained range. A break on
+    // glue discards that last glue, even when its stretch is infinite.
+    let private lineAdjustment (counts : int[]) (items : Item[]) startIdx endIdx finite =
+        let past =
+            match items.[endIdx - 1] with
+            | Glue _ -> endIdx - 1
+            | _ -> endIdx
+
+        if counts.[past] > counts.[startIdx] then
+            infinity
+        else
+            finite
+
     /// Once a layout has been chosen we display the per-line ratio as TeX would perceive it,
     /// which means discarding any trailing glue at the breakpoint and leading glue at the start.
     let private computeDisplayedAdjustmentRatio
@@ -347,29 +386,36 @@ module LineBreaker =
             match itemsArray.[endIdx - 1] with
             | Glue g ->
                 actualWidth <- actualWidth - float g.Width
-                totalStretch <- totalStretch - float g.Stretch
-                totalShrink <- totalShrink - float g.Shrink
+                totalStretch <- totalStretch - WidthTriple.finitePart g.Stretch
+                totalShrink <- totalShrink - WidthTriple.finitePart g.Shrink
             | Penalty p when not (Single.IsPositiveInfinity p.Cost) -> actualWidth <- actualWidth + float p.Width
             | _ -> ()
 
         // Exclude leading discardable items
         let mutable idx = startIdx
 
-        while idx < endIdx && idx < itemsArray.Length do
+        let mutable scanning = true
+
+        while scanning && idx < endIdx do
             match itemsArray.[idx] with
             | Glue g ->
                 actualWidth <- actualWidth - float g.Width
-                totalStretch <- totalStretch - float g.Stretch
-                totalShrink <- totalShrink - float g.Shrink
+                totalStretch <- totalStretch - WidthTriple.finitePart g.Stretch
+                totalShrink <- totalShrink - WidthTriple.finitePart g.Shrink
                 idx <- idx + 1
             | Penalty _ -> idx <- idx + 1
-            | _ -> idx <- endIdx
+            | Box _ -> scanning <- false
+
+        let totalShrink =
+            lineAdjustment sums.InfiniteShrink itemsArray idx endIdx totalShrink
 
         let diff = float options.LineWidth - actualWidth
 
         // Add RightSkip stretch to match the algorithm's break selection logic.
         // This ensures the displayed ratio reflects what the algorithm actually computed.
-        let effectiveStretch = totalStretch + float options.RightSkip.Stretch
+        let effectiveStretch =
+            lineAdjustment sums.Fills itemsArray idx endIdx totalStretch
+            + float options.RightSkip.Stretch
 
         if fitsExactly options.LineWidth actualWidth then
             0.0f
@@ -681,7 +727,7 @@ module LineBreaker =
         // Seed the active list with the start node
         appendActiveEntryForNode 0 0
 
-        let inline computeRatioFromTriple (widthTriple : WidthTriple) (endIdx : int) =
+        let inline computeRatioFromTriple (widthTriple : WidthTriple) (startIdx : int) (endIdx : int) =
             // Start with the raw width from cumulative sums
             let mutable adjustedWidth = widthTriple.Width
             let mutable adjustedStretch = widthTriple.Stretch
@@ -698,19 +744,24 @@ module LineBreaker =
                 match items.[endIdx - 1] with
                 | Glue g ->
                     adjustedWidth <- adjustedWidth - float g.Width
-                    adjustedStretch <- adjustedStretch - float g.Stretch
-                    adjustedShrink <- adjustedShrink - float g.Shrink
+                    adjustedStretch <- adjustedStretch - WidthTriple.finitePart g.Stretch
+                    adjustedShrink <- adjustedShrink - WidthTriple.finitePart g.Shrink
                 | Penalty p when not (Single.IsPositiveInfinity p.Cost) ->
                     // A forbidden final penalty is passed over on the way
                     // to the implicit paragraph end. Its hyphen is unused.
                     adjustedWidth <- adjustedWidth + float p.Width
                 | _ -> ()
 
+            let adjustedShrink =
+                lineAdjustment sums.InfiniteShrink items startIdx endIdx adjustedShrink
+
             let diff = float options.LineWidth - adjustedWidth
 
             // Add RightSkip stretch to provide baseline stretchability for single-word lines.
             // This prevents all underfull single-word lines from being treated as equally bad.
-            let totalStretch = adjustedStretch + float options.RightSkip.Stretch
+            let totalStretch =
+                lineAdjustment sums.Fills items startIdx endIdx adjustedStretch
+                + float options.RightSkip.Stretch
 
             let ratio =
                 if fitsExactly options.LineWidth adjustedWidth then
@@ -768,7 +819,7 @@ module LineBreaker =
                         let prevNode = nodes.[prevNodeIdx]
                         let prevPos = prevNode.Position
 
-                        let ratioResult, actualWidth, _ = computeRatioFromTriple curActiveWidth i
+                        let ratioResult, actualWidth, _ = computeRatioFromTriple curActiveWidth prevPos i
 
                         let minPossibleWidth = minimumWidth sums maxCompression prevPos bounds.[i - 1]
 

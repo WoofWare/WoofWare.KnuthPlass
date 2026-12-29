@@ -6,6 +6,60 @@ open FsUnitTyped
 
 [<TestFixture>]
 module GlueTests =
+
+    [<Test>]
+    let ``Infinite stretch only affects lines containing that glue`` () =
+        let fill = Items.glue 0.f infinityf 0.f
+        let words = [| Items.box 3.f ; Items.glue 1.f 2.f 0.f ; Items.box 4.f |]
+        let items = [| Items.box 5.f ; fill ; Items.forcedBreak () ; yield! words |]
+        let options = LineBreakOptions.Default 10.f
+
+        LineBreaker.breakLines options items
+        |> Array.map (fun line -> line.AdjustmentRatio)
+        |> shouldEqual [| 0.f ; 1.f |]
+        // A break on the infinite glue itself discards its stretch.
+        let lines = LineBreaker.breakLines options (Array.append words [| fill |])
+        lines |> Array.map (fun line -> line.AdjustmentRatio) |> shouldEqual [| 1.f |]
+
+    [<Test>]
+    let ``A previous fill leaves the chosen word breaks unchanged`` () =
+        let fill = Items.glue 0.f infinityf 0.f
+        let space = Glue Items.monospaceGlue
+
+        let items =
+            [|
+                Items.box 10.f
+                fill
+                Items.forcedBreak ()
+                Items.box 1.f
+                space
+                Items.box 1.f
+                space
+                Items.box 8.f
+                fill
+                Items.forcedBreak ()
+            |]
+
+        LineBreaker.breakLines (LineBreakOptions.DefaultMonospace 10.f) items
+        |> Array.map (fun line -> line.End)
+        |> shouldEqual [| 3 ; 7 ; 10 |]
+
+    [<Test>]
+    let ``Infinite shrink stays local to its own line`` () =
+        let items =
+            [|
+                Items.box 10.f
+                Items.glue 0.f 0.f infinityf
+                Items.forcedBreak ()
+                Items.box 5.f
+                Items.glue 2.f 0.f 4.f
+                Items.box 5.f
+            |]
+
+        LineBreaker.breakLines (LineBreakOptions.Default 10.f) items
+        |> Array.map (fun line -> line.End, line.AdjustmentRatio)
+        |> shouldEqual [| 3, 0.f ; 6, -0.5f |]
+
     [<Test>]
     let ``Glue stretches when line is too short`` () =
         let items = [| Items.box 30.0f ; Items.glue 10.0f 20.0f 5.0f ; Items.box 30.0f |]
