@@ -14,29 +14,37 @@ type private BreakNode =
         WasFlagged : bool
     }
 
-/// Precomputed cumulative sums for efficient line computation
+/// Sum in double precision. A prefix can be much wider than a single line,
+/// and rounding it to single precision can make an exact fit look overfull.
 type private CumulativeSums =
     {
-        Width : float32[]
-        Stretch : float32[]
-        Shrink : float32[]
+        Width : float[]
+        // Infinite glue is counted separately. Subtracting two infinite
+        // prefix sums would lose the finite stretch between them.
+        Stretch : float[]
+        Fills : int[]
+        InfiniteShrink : int[]
+        Shrink : float[]
     }
 
 [<Struct>]
 type internal WidthTriple =
     {
-        Width : float32
-        Stretch : float32
-        Shrink : float32
+        Width : float
+        Stretch : float
+        Shrink : float
     }
 
 [<RequireQualifiedAccess>]
 module internal WidthTriple =
+    let finitePart (value : float32) =
+        if Single.IsPositiveInfinity value then 0.0 else float value
+
     let zero : WidthTriple =
         {
-            Width = 0.0f
-            Stretch = 0.0f
-            Shrink = 0.0f
+            Width = 0.0
+            Stretch = 0.0
+            Shrink = 0.0
         }
 
     let inline add (a : WidthTriple) (b : WidthTriple) : WidthTriple =
@@ -57,15 +65,15 @@ module internal WidthTriple =
         match item with
         | Box box ->
             {
-                Width = box.Width
-                Stretch = 0.0f
-                Shrink = 0.0f
+                Width = float box.Width
+                Stretch = 0.0
+                Shrink = 0.0
             }
         | Glue glue ->
             {
-                Width = glue.Width
-                Stretch = glue.Stretch
-                Shrink = glue.Shrink
+                Width = float glue.Width
+                Stretch = finitePart glue.Stretch
+                Shrink = finitePart glue.Shrink
             }
         | Penalty _ -> zero
 
@@ -86,9 +94,13 @@ type private ActiveEntry =
 type private PrecomputedState =
     {
         Sums : CumulativeSums
-        WidthMinusShrink : float32[]
-        SuffixMinWidthMinusShrink : float32[]
+        FutureWidths : struct (float * float * int)[]
         ForcedBreakAhead : bool[]
+        /// EffectiveStart.[p] is the index of the first Box at or after position p (or the
+        /// paragraph end if there is none). A line starting at p only renders items from
+        /// EffectiveStart.[p] onwards: leading glue and penalties are discardable (TeX's
+        /// post_line_break discards them, and break_width excludes them, tex.web:838-845).
+        EffectiveStart : int[]
     }
 
 /// The module holding the heart of the Knuth-Plass algorithm.
@@ -116,49 +128,184 @@ module LineBreaker =
     /// when s <= 0). We use infinity as a sentinel since it's never a valid adjustment ratio.
     let private noStretchRatio = Single.PositiveInfinity
 
+    // Measure intervals in double precision, then respect the resolution
+    // of the single-precision target. Keep the absolute tolerance near zero.
+    let private fitsExactly (target : float32) (width : float) =
+        float32 width = target || abs (float target - width) < 1e-6
+
+    // Snap only near a fitness boundary, and only when the adjusted
+    // width really rounds to the requested single-precision width.
+    // The absolute width tolerance would distort ratios for tiny glue.
+    let private adjustmentRatio (target : float32) width capacity =
+        let ratio = (float target - width) / capacity
+        let boundary = if abs ratio < 0.75 then 0.5 else 1.0
+        let boundary = if ratio < 0.0 then -boundary else boundary
+
+        if abs (ratio - boundary) < 1e-4 && float32 (width + boundary * capacity) = target then
+            float32 boundary
+        else
+            float32 ratio
+
+    let private minimumRatio = -1.0f - 1e-6f
+    // A ratio just below the cutoff can round up to minimumRatio. Allow
+    // one further representable step when bounding future compression.
+    let private maxCompression = -float(MathF.BitDecrement minimumRatio)
+
     let private computeCumulativeSums (items : Item[]) : CumulativeSums =
         let n = items.Length
         let width = Array.zeroCreate (n + 1)
         let stretch = Array.zeroCreate (n + 1)
+        let fills = Array.zeroCreate (n + 1)
+        let infiniteShrink = Array.zeroCreate (n + 1)
         let shrink = Array.zeroCreate (n + 1)
 
         for i in 0 .. n - 1 do
             width.[i + 1] <- width.[i]
             stretch.[i + 1] <- stretch.[i]
+            fills.[i + 1] <- fills.[i]
+            infiniteShrink.[i + 1] <- infiniteShrink.[i]
             shrink.[i + 1] <- shrink.[i]
 
             match items.[i] with
-            | Box b -> width.[i + 1] <- width.[i + 1] + b.Width
+            | Box b -> width.[i + 1] <- width.[i + 1] + float b.Width
             | Glue g ->
-                width.[i + 1] <- width.[i + 1] + g.Width
-                stretch.[i + 1] <- stretch.[i + 1] + g.Stretch
-                shrink.[i + 1] <- shrink.[i + 1] + g.Shrink
+                width.[i + 1] <- width.[i + 1] + float g.Width
+                stretch.[i + 1] <- stretch.[i + 1] + WidthTriple.finitePart g.Stretch
+
+                if Single.IsPositiveInfinity g.Stretch then
+                    fills.[i + 1] <- fills.[i + 1] + 1
+
+                shrink.[i + 1] <- shrink.[i + 1] + WidthTriple.finitePart g.Shrink
+
+                if Single.IsPositiveInfinity g.Shrink then
+                    infiniteShrink.[i + 1] <- infiniteShrink.[i + 1] + 1
             | Penalty _ -> ()
 
         {
             Width = width
             Stretch = stretch
+            Fills = fills
+            InfiniteShrink = infiniteShrink
             Shrink = shrink
         }
+
+    /// In Knuth-Plass/TeX, we can break at the following positions (tex.web references):
+    /// 0. Start of paragraph (tex.web:16999-17035 creates an active breakpoint here)
+    /// 1. After glue that follows a box (tex.web:17109-17118, 16969-16971)
+    /// 2. At any penalty with finite cost (tex.web:16350-16408)
+    /// 3. At the end of the paragraph
+    let isValidBreakpoint (itemsArray : Item array) (idx : int) : bool =
+        if idx = 0 then
+            true // Start of paragraph (tex.web:16999-17035)
+        elif idx = itemsArray.Length then
+            true // End of paragraph - always a valid breakpoint
+        elif idx > 0 && idx < itemsArray.Length then
+            // Look at the item just before this position
+            match itemsArray.[idx - 1] with
+            | Glue _ ->
+                // Can break after glue, but only if preceded by a box (tex.web:17109-17118)
+                // "If |type(cur_p)=glue_node| then |cur_p| is a legal breakpoint
+                // if and only if |auto_breaking| is true and |prev_p| does not
+                // point to a glue node, penalty node, explicit kern node, or math node"
+                // Note: TeX only looks backward, not forward. If multiple glues follow a box,
+                // only the first one is a legal breakpoint. Subsequent glues at line start
+                // are pruned later (tex.web:17297, 17304).
+                if idx >= 2 then
+                    match itemsArray.[idx - 2] with
+                    | Box _ -> true
+                    | _ -> false // Glue not preceded by Box
+                else
+                    false // At position 1, glue at position 0 has no preceding box
+            | Penalty p ->
+                // Can break at penalty only if cost < infinity (tex.web:16407-16408)
+                // "if abs(pi)>=inf_penalty then if pi>0 then return"
+                not (Single.IsPositiveInfinity p.Cost)
+            | Box _ -> false // Cannot break after a box
+        else
+            false
+
+    let private getPenaltyAt (itemsArray : Item array) (idx : int) : float32 * bool =
+        if idx >= itemsArray.Length then
+            // End of paragraph - implicit forced break (TeX behavior)
+            Single.NegativeInfinity, false
+        elif idx > 0 then
+            match itemsArray.[idx - 1] with
+            | Penalty p -> p.Cost, p.Flagged
+            | _ -> 0.0f, false
+        else
+            0.0f, false
+
+    // Subtracting two large compressed prefixes can lose the last few
+    // bits of a line. Round each operation outwards for pruning only.
+    let private lowerCompressed compression width shrink =
+        if compression = 1.0 then
+            width - shrink
+        else
+            Math.BitDecrement (width - Math.BitIncrement (compression * shrink))
+
+    let private upperCompressed compression width shrink =
+        if compression = 1.0 then
+            width - shrink
+        else
+            Math.BitIncrement (width - Math.BitDecrement (compression * shrink))
+
+    // For signed shrink, min(width, width - shrink) is the narrowest
+    // possible line. Minimise both expressions separately over *legal*
+    // endpoints. Subtract the corresponding prefix only after taking
+    // each minimum, so opposite signed adjustments can still cancel.
+    let private futureWidths (items : Item[]) (sums : CumulativeSums) compression =
+        let n = items.Length
+        let bounds = Array.zeroCreate (n + 1)
+        let mutable natural = infinity
+        let mutable compressed = infinity
+        let mutable shrinkCount = 0
+
+        for j = n downto 1 do
+            if isValidBreakpoint items j then
+                let past, extra =
+                    match items.[j - 1] with
+                    | Glue _ -> j - 1, 0.0
+                    | Penalty p when not (Single.IsPositiveInfinity p.Cost) -> j, float p.Width
+                    | _ -> j, 0.0
+
+                // A positive discretionary width disappears if we skip
+                // this break. Keep that unbroken prefix eligible. Rescue
+                // comparisons use actual endpoint widths.
+                let extra =
+                    if compression = 1.0 || fst (getPenaltyAt items j) = Single.NegativeInfinity then
+                        extra
+                    else
+                        min 0.0 extra
+
+                let width = sums.Width.[past] + extra
+                let shrunk = lowerCompressed compression width sums.Shrink.[past]
+
+                if fst (getPenaltyAt items j) = Single.NegativeInfinity then
+                    // A candidate cannot cross a mandatory break.
+                    natural <- width
+                    compressed <- shrunk
+                    // The mandatory endpoint is the furthest reachable one.
+                    shrinkCount <- sums.InfiniteShrink.[past]
+                else
+                    natural <- min natural width
+                    compressed <- min compressed shrunk
+
+            bounds.[j - 1] <- struct (natural, compressed, shrinkCount)
+
+        bounds
+
+    let private minimumWidth (sums : CumulativeSums) compression startIdx (struct (natural, compressed, shrinkCount)) =
+        if shrinkCount > sums.InfiniteShrink.[startIdx] then
+            -infinity
+        else
+            min
+                (natural - sums.Width.[startIdx])
+                (compressed
+                 - upperCompressed compression sums.Width.[startIdx] sums.Shrink.[startIdx])
 
     let private computePrecomputedState (items : Item[]) : PrecomputedState =
         let n = items.Length
         let sums = computeCumulativeSums items
-
-        // Precompute width-minus-shrink to cheaply bound how small a line can ever be
-        // if we keep extending it. This lets us drop hopeless active nodes early.
-        let widthMinusShrink = Array.zeroCreate (n + 1)
-
-        for i = 0 to n do
-            widthMinusShrink.[i] <- sums.Width.[i] - sums.Shrink.[i]
-
-        let suffixMinWidthMinusShrink = Array.zeroCreate (n + 1)
-        let mutable runningMin = Single.PositiveInfinity
-
-        for i = n downto 0 do
-            let candidate = widthMinusShrink.[i]
-            runningMin <- min runningMin candidate
-            suffixMinWidthMinusShrink.[i] <- runningMin
 
         // Track whether there is an EXPLICIT forced break at or after each position.
         // This lets us preserve active nodes when an upcoming -infinity penalty could
@@ -206,78 +353,35 @@ module LineBreaker =
 
             arr
 
+        let effectiveStart = Array.zeroCreate (n + 1)
+        effectiveStart.[n] <- n
+
+        for i = n - 1 downto 0 do
+            effectiveStart.[i] <-
+                match items.[i] with
+                | Box _ -> i
+                | Glue _
+                | Penalty _ -> effectiveStart.[i + 1]
+
         {
             Sums = sums
-            WidthMinusShrink = widthMinusShrink
-            SuffixMinWidthMinusShrink = suffixMinWidthMinusShrink
+            FutureWidths = futureWidths items sums maxCompression
             ForcedBreakAhead = forcedBreakAhead
+            EffectiveStart = effectiveStart
         }
 
-    /// Once a layout has been chosen we display the per-line ratio as TeX would perceive it,
-    /// which means discarding any trailing glue at the breakpoint and leading glue at the start.
-    let private computeDisplayedAdjustmentRatio
-        (itemsArray : Item array)
-        (sums : CumulativeSums)
-        (options : LineBreakOptions)
-        (startIdx : int)
-        (endIdx : int)
-        : float32
-        =
-        let mutable actualWidth = sums.Width.[endIdx] - sums.Width.[startIdx]
-        let mutable totalStretch = sums.Stretch.[endIdx] - sums.Stretch.[startIdx]
-        let mutable totalShrink = sums.Shrink.[endIdx] - sums.Shrink.[startIdx]
+    // Include only fills strictly inside the retained range. A break on
+    // glue discards that last glue, even when its stretch is infinite.
+    let private lineAdjustment (counts : int[]) (items : Item[]) startIdx endIdx finite =
+        let past =
+            match items.[endIdx - 1] with
+            | Glue _ -> endIdx - 1
+            | _ -> endIdx
 
-        // Exclude trailing glue
-        if endIdx > 0 && endIdx <= itemsArray.Length then
-            match itemsArray.[endIdx - 1] with
-            | Glue g ->
-                actualWidth <- actualWidth - g.Width
-                totalStretch <- totalStretch - g.Stretch
-                totalShrink <- totalShrink - g.Shrink
-            | Penalty p -> actualWidth <- actualWidth + p.Width
-            | _ -> ()
-
-        // Exclude leading discardable items
-        let mutable idx = startIdx
-
-        while idx < endIdx && idx < itemsArray.Length do
-            match itemsArray.[idx] with
-            | Glue g ->
-                actualWidth <- actualWidth - g.Width
-                totalStretch <- totalStretch - g.Stretch
-                totalShrink <- totalShrink - g.Shrink
-                idx <- idx + 1
-            | Penalty _ -> idx <- idx + 1
-            | _ -> idx <- endIdx
-
-        let diff = options.LineWidth - actualWidth
-
-        // Add RightSkip stretch to match the algorithm's break selection logic.
-        // This ensures the displayed ratio reflects what the algorithm actually computed.
-        let effectiveStretch = totalStretch + options.RightSkip.Stretch
-
-        // Use 1e-6f as epsilon for float32 "close enough to zero" comparisons.
-        // Float32 has ~7 significant digits (machine epsilon ~1.2e-7), so 1e-6f
-        // is appropriate for detecting "perfect fit" when differences may arise
-        // from accumulated floating-point errors.
-        if abs diff < 1e-6f then
-            0.0f
-        elif diff > 0.0f then
-            if effectiveStretch > 0.0f then
-                diff / effectiveStretch
-            else
-                noStretchRatio
-        // Clamp overfull lines to ratio -1.0.
-        // Note: TeX's hpack (tex.web:13104-13115) sets glue_sign to "normal" (not "shrinking")
-        // when there's no shrink available, so TeX doesn't actually produce a meaningful -1.0
-        // ratio in that case. However, we need to return a usable value for our API, and -1.0
-        // is a sensible convention meaning "maximally compressed / overfull".
-        else if totalShrink > 0.0f then
-            max -1.0f (diff / totalShrink)
+        if counts.[past] > counts.[startIdx] then
+            infinity
         else
-            // No shrink available but line is overfull: return -1.0 as our convention
-            // for "maximally compressed". This provides a usable value rather than NaN/infinity.
-            -1.0f
+            finite
 
     let inline private fitnessClass (ratio : float32) : FitnessClass =
         if ratio < -0.5f then FitnessClass.Tight
@@ -354,52 +458,6 @@ module LineBreaker =
 
         demerits
 
-    /// In Knuth-Plass/TeX, we can break at the following positions (tex.web references):
-    /// 0. Start of paragraph (tex.web:16999-17035 creates an active breakpoint here)
-    /// 1. After glue that follows a box (tex.web:17109-17118, 16969-16971)
-    /// 2. At any penalty with finite cost (tex.web:16350-16408)
-    /// 3. At the end of the paragraph
-    let isValidBreakpoint (itemsArray : Item array) (idx : int) : bool =
-        if idx = 0 then
-            true // Start of paragraph (tex.web:16999-17035)
-        elif idx = itemsArray.Length then
-            true // End of paragraph - always a valid breakpoint
-        elif idx > 0 && idx < itemsArray.Length then
-            // Look at the item just before this position
-            match itemsArray.[idx - 1] with
-            | Glue _ ->
-                // Can break after glue, but only if preceded by a box (tex.web:17109-17118)
-                // "If |type(cur_p)=glue_node| then |cur_p| is a legal breakpoint
-                // if and only if |auto_breaking| is true and |prev_p| does not
-                // point to a glue node, penalty node, explicit kern node, or math node"
-                // Note: TeX only looks backward, not forward. If multiple glues follow a box,
-                // only the first one is a legal breakpoint. Subsequent glues at line start
-                // are pruned later (tex.web:17297, 17304).
-                if idx >= 2 then
-                    match itemsArray.[idx - 2] with
-                    | Box _ -> true
-                    | _ -> false // Glue not preceded by Box
-                else
-                    false // At position 1, glue at position 0 has no preceding box
-            | Penalty p ->
-                // Can break at penalty only if cost < infinity (tex.web:16407-16408)
-                // "if abs(pi)>=inf_penalty then if pi>0 then return"
-                not (Single.IsPositiveInfinity p.Cost)
-            | Box _ -> false // Cannot break after a box
-        else
-            false
-
-    let private getPenaltyAt (itemsArray : Item array) (idx : int) : float32 * bool =
-        if idx >= itemsArray.Length then
-            // End of paragraph - implicit forced break (TeX behavior)
-            Single.NegativeInfinity, false
-        elif idx > 0 then
-            match itemsArray.[idx - 1] with
-            | Penalty p -> p.Cost, p.Flagged
-            | _ -> 0.0f, false
-        else
-            0.0f, false
-
     type private PendingCandidate =
         {
             PrevNodeIdx : int
@@ -436,9 +494,11 @@ module LineBreaker =
         trace (fun () -> $"=== Starting tryBreakLines: isFinalPass=%b{isFinalPass} ===")
         let n = items.Length
         let sums = precomputed.Sums
-        let widthMinusShrink = precomputed.WidthMinusShrink
-        let suffixMinWidthMinusShrink = precomputed.SuffixMinWidthMinusShrink
+        // Include the current legal endpoint when pruning. In particular,
+        // an underfull line above tolerance is still a viable rescue.
+        let bounds = precomputed.FutureWidths
         let forcedBreakAhead = precomputed.ForcedBreakAhead
+        let effectiveStart = precomputed.EffectiveStart
 
         // Track the best node at each position for each fitness class.
         // A value of IntMin means "not set".
@@ -618,46 +678,61 @@ module LineBreaker =
         // Seed the active list with the start node
         appendActiveEntryForNode 0 0
 
-        let inline computeRatioFromTriple (widthTriple : WidthTriple) (endIdx : int) =
-            // Start with the raw width from cumulative sums
-            let mutable adjustedWidth = widthTriple.Width
-            let mutable adjustedStretch = widthTriple.Stretch
-            let mutable adjustedShrink = widthTriple.Shrink
+        let inline computeRatioFromTriple (widthTriple : WidthTriple) (startIdx : int) (endIdx : int) =
+            // Exclude leading discardable items (glue and penalties before the first box):
+            // they are discarded from the output (post_line_break), and TeX's break_width
+            // (tex.web:838-845) excludes them when measuring subsequent lines, so break
+            // selection must not count them either. Clamp to endIdx so that a line consisting
+            // entirely of discardables is measured as empty rather than reaching past its end.
+            let discardEnd = min effectiveStart.[startIdx] endIdx
+
+            let mutable adjustedWidth =
+                widthTriple.Width - (sums.Width.[discardEnd] - sums.Width.[startIdx])
+
+            let mutable adjustedStretch =
+                widthTriple.Stretch - (sums.Stretch.[discardEnd] - sums.Stretch.[startIdx])
+
+            let mutable adjustedShrink =
+                widthTriple.Shrink - (sums.Shrink.[discardEnd] - sums.Shrink.[startIdx])
 
             // Exclude trailing glue: if we're breaking right after a glue at endIdx-1,
             // that glue should not contribute to this line's width (TeX behavior: glue
-            // is added to active_width AFTER try_break is called)
-            //
-            // Note: We do NOT exclude leading glue here. That only happens later when
-            // displaying/building actual lines (in post_line_break). During the algorithm,
-            // TeX uses the full cumulative width to decide which breaks are optimal.
+            // is added to active_width AFTER try_break is called). Skip this if the glue
+            // was already excluded as a leading discardable.
             if endIdx > 0 && endIdx <= items.Length then
                 match items.[endIdx - 1] with
-                | Glue g ->
-                    adjustedWidth <- adjustedWidth - g.Width
-                    adjustedStretch <- adjustedStretch - g.Stretch
-                    adjustedShrink <- adjustedShrink - g.Shrink
-                | Penalty p ->
-                    // Penalty width IS included (e.g., hyphen width)
-                    adjustedWidth <- adjustedWidth + p.Width
+                | Glue g when endIdx - 1 >= discardEnd ->
+                    adjustedWidth <- adjustedWidth - float g.Width
+                    adjustedStretch <- adjustedStretch - WidthTriple.finitePart g.Stretch
+                    adjustedShrink <- adjustedShrink - WidthTriple.finitePart g.Shrink
+                | Glue _ -> ()
+                | Penalty p when not (Single.IsPositiveInfinity p.Cost) ->
+                    // A forbidden final penalty is passed over on the way
+                    // to the implicit paragraph end. Its hyphen is unused.
+                    adjustedWidth <- adjustedWidth + float p.Width
                 | _ -> ()
 
-            let diff = options.LineWidth - adjustedWidth
+            let adjustedShrink =
+                lineAdjustment sums.InfiniteShrink items discardEnd endIdx adjustedShrink
+
+            let diff = float options.LineWidth - adjustedWidth
 
             // Add RightSkip stretch to provide baseline stretchability for single-word lines.
             // This prevents all underfull single-word lines from being treated as equally bad.
-            let totalStretch = adjustedStretch + options.RightSkip.Stretch
+            let totalStretch =
+                lineAdjustment sums.Fills items discardEnd endIdx adjustedStretch
+                + float options.RightSkip.Stretch
 
             let ratio =
-                if abs diff < 1e-6f then
+                if fitsExactly options.LineWidth adjustedWidth then
                     ValueSome 0.0f
-                elif diff > 0.0f then
-                    if totalStretch > 0.0f then
-                        ValueSome (diff / totalStretch)
+                elif diff > 0.0 then
+                    if totalStretch > 0.0 then
+                        ValueSome (adjustmentRatio options.LineWidth adjustedWidth totalStretch)
                     else
                         ValueSome noStretchRatio
-                elif adjustedShrink > 0.0f then
-                    ValueSome (diff / adjustedShrink)
+                elif adjustedShrink > 0.0 then
+                    ValueSome (adjustmentRatio options.LineWidth adjustedWidth adjustedShrink)
                 else
                     ValueNone
 
@@ -667,6 +742,10 @@ module LineBreaker =
         let pendingNodes : PendingCandidate option array = Array.create 4 None
         let nodesToDeactivate = System.Collections.Generic.HashSet<int> ()
         let newlyCreatedNodes = ResizeArray<int> ()
+        // All predecessors that start at the same retained box and agree
+        // on fitness and flaggedness have identical future line costs.
+        // At a given breakpoint we only need to compare the current flag.
+        let equivalentEntries = Array.create 4 -1
 
         // On pass 2, track high-badness but non-overfull breaks as rescue candidates.
         // If no feasible break is found, we use the best rescue candidate.
@@ -680,6 +759,7 @@ module LineBreaker =
 
             for j = 0 to pendingNodes.Length - 1 do
                 pendingNodes.[j] <- None
+                equivalentEntries.[j] <- -1
 
             // Update the active width to include the contribution from the previous item
             let itemTriple = WidthTriple.ofItem items.[i - 1]
@@ -704,12 +784,26 @@ module LineBreaker =
                         let prevNode = nodes.[prevNodeIdx]
                         let prevPos = prevNode.Position
 
-                        let ratioResult, actualWidth, _ = computeRatioFromTriple curActiveWidth i
+                        let ratioResult, actualWidth, _ = computeRatioFromTriple curActiveWidth prevPos i
 
-                        let minPossibleWidth = suffixMinWidthMinusShrink.[i] - widthMinusShrink.[prevPos]
+                        let effStart = effectiveStart.[prevPos]
+
+                        if not isForced && effStart = effectiveStart.[i] && prevNode.WasFlagged = isFlagged then
+                            equivalentEntries.[int prevNode.Fitness] <- currentEntryIdx
+
+                        let minPossibleWidth =
+                            // Within a discardable run the next break can
+                            // still precede the first retained box.
+                            if effStart >= i then
+                                0.0
+                            else
+                                minimumWidth sums maxCompression effStart bounds.[i - 1]
 
                         let forcedBreakInTail = forcedBreakAhead.[prevPos]
-                        let noFutureFit = minPossibleWidth > options.LineWidth + 1e-9f
+
+                        let noFutureFit =
+                            minPossibleWidth > float options.LineWidth
+                            && not (fitsExactly options.LineWidth minPossibleWidth)
 
                         trace (fun () ->
                             let ratioStr =
@@ -728,7 +822,7 @@ module LineBreaker =
                         // Feasibility check: require ratio >= -1 AND badness <= tolerance.
                         // This applies on BOTH passes to maintain O(N) complexity.
                         // The artificial_demerits guard (elsewhere) handles rescue when needed.
-                        | ValueSome ratio when ratio >= -1.0f - 1e-6f && badness ratio <= options.Tolerance ->
+                        | ValueSome ratio when ratio >= minimumRatio && badness ratio <= options.Tolerance ->
                             // Feasibility: accept if non-overfull AND within tolerance
                             let fitness = fitnessClass ratio
                             let isLast = i = n
@@ -809,7 +903,7 @@ module LineBreaker =
                         // else: noFutureFit is false or forcedBreakInTail is true - keep the node active
                         | ValueSome ratio ->
                             // Ratio doesn't meet feasibility conditions (overfull or badness > tolerance)
-                            let isNonOverfull = ratio >= -1.0f - 1e-6f
+                            let isNonOverfull = ratio >= minimumRatio
 
                             trace (fun () ->
                                 $"    INFEASIBLE: ratio=%.4f{ratio} (>= -1: %b{isNonOverfull}), badness=%.2f{badness ratio} (<= tol: %b{badness ratio <= options.Tolerance}), noFutureFit=%b{noFutureFit}, forcedBreakInTail=%b{forcedBreakInTail}"
@@ -1024,6 +1118,22 @@ module LineBreaker =
                                             }
                                 | _ -> ()
 
+                // A run of discardables can offer a breakpoint at each
+                // penalty. Keep the cheaper prefix for each equivalent
+                // state and preserve the earlier break on ties. A forced
+                // break always starts a new active list.
+                for fitnessIdx in 0..3 do
+                    let entry = equivalentEntries.[fitnessIdx]
+
+                    match pendingNodes.[fitnessIdx] with
+                    | Some candidate when entry >= 0 && not (nodesToDeactivate.Contains entry) ->
+                        match activeEntries.[entry].Kind with
+                        | ActiveNode prev when nodes.[prev].Demerits <= candidate.Demerits ->
+                            pendingNodes.[fitnessIdx] <- None
+                        | ActiveNode _ -> nodesToDeactivate.Add entry |> ignore
+                        | _ -> failwith "Expected an active predecessor."
+                    | _ -> ()
+
                 // Now perform deactivations (after forced break rescue has found active nodes)
                 for entry in nodesToDeactivate do
                     removeActiveEntry entry
@@ -1110,14 +1220,13 @@ module LineBreaker =
                 | prevIdx ->
                     let prevNode = nodes.[prevIdx]
 
-                    let displayRatio =
-                        computeDisplayedAdjustmentRatio items sums options prevNode.Position node.Position
-
                     let line =
                         {
                             Start = prevNode.Position
                             End = node.Position
-                            AdjustmentRatio = displayRatio
+                            // The selected ratio already excludes discardable glue.
+                            // Overfull rescues use -infinity or a ratio below -1.
+                            AdjustmentRatio = max -1.f node.Ratio
                         }
 
                     result.Add line

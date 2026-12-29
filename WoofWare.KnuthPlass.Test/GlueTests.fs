@@ -6,6 +6,60 @@ open FsUnitTyped
 
 [<TestFixture>]
 module GlueTests =
+
+    [<Test>]
+    let ``Infinite stretch only affects lines containing that glue`` () =
+        let fill = Items.glue 0.f infinityf 0.f
+        let words = [| Items.box 3.f ; Items.glue 1.f 2.f 0.f ; Items.box 4.f |]
+        let items = [| Items.box 5.f ; fill ; Items.forcedBreak () ; yield! words |]
+        let options = LineBreakOptions.Default 10.f
+
+        LineBreaker.breakLines options items
+        |> Array.map (fun line -> line.AdjustmentRatio)
+        |> shouldEqual [| 0.f ; 1.f |]
+        // A break on the infinite glue itself discards its stretch.
+        let lines = LineBreaker.breakLines options (Array.append words [| fill |])
+        lines |> Array.map (fun line -> line.AdjustmentRatio) |> shouldEqual [| 1.f |]
+
+    [<Test>]
+    let ``A previous fill leaves the chosen word breaks unchanged`` () =
+        let fill = Items.glue 0.f infinityf 0.f
+        let space = Glue Items.monospaceGlue
+
+        let items =
+            [|
+                Items.box 10.f
+                fill
+                Items.forcedBreak ()
+                Items.box 1.f
+                space
+                Items.box 1.f
+                space
+                Items.box 8.f
+                fill
+                Items.forcedBreak ()
+            |]
+
+        LineBreaker.breakLines (LineBreakOptions.DefaultMonospace 10.f) items
+        |> Array.map (fun line -> line.End)
+        |> shouldEqual [| 3 ; 7 ; 10 |]
+
+    [<Test>]
+    let ``Infinite shrink stays local to its own line`` () =
+        let items =
+            [|
+                Items.box 10.f
+                Items.glue 0.f 0.f infinityf
+                Items.forcedBreak ()
+                Items.box 5.f
+                Items.glue 2.f 0.f 4.f
+                Items.box 5.f
+            |]
+
+        LineBreaker.breakLines (LineBreakOptions.Default 10.f) items
+        |> Array.map (fun line -> line.End, line.AdjustmentRatio)
+        |> shouldEqual [| 3, 0.f ; 6, -0.5f |]
+
     [<Test>]
     let ``Glue stretches when line is too short`` () =
         let items = [| Items.box 30.0f ; Items.glue 10.0f 20.0f 5.0f ; Items.box 30.0f |]
@@ -137,3 +191,79 @@ module GlueTests =
                     | Item.Box _ -> () // Valid: glue preceded by box
                     | other -> failwithf "Glue at position %d not preceded by box, but by %A" (breakIndex - 1) other
                 | _ -> ()
+
+    [<Test>]
+    let ``A second glue between exact fits disappears at the break`` () =
+        let space = Items.glue 1.f 0.f 0.f
+        let items = [| Items.box 10.f ; space ; space ; Items.box 10.f |]
+
+        LineBreaker.breakLines (LineBreakOptions.Default 10.f) items
+        |> Array.map (fun line -> line.End, line.AdjustmentRatio)
+        |> shouldEqual [| 2, 0.f ; 4, 0.f |]
+
+    [<Test>]
+    let ``Discard a lone trailing glue exactly once`` () =
+        let items = [| Items.box 10.f ; Items.forcedBreak () ; Items.glue 1.f 0.f 0.f |]
+
+        LineBreaker.breakLines (LineBreakOptions.DefaultMonospace 10.f) items
+        |> Array.map (fun line -> line.End, line.AdjustmentRatio)
+        |> shouldEqual [| 2, 0.f ; 3, 2.5f |]
+
+    [<Test>]
+    let ``Discard fractional glue after earlier forced lines`` () =
+        let full = Items.box 20.f
+        let hard = Items.forcedBreak ()
+
+        let items =
+            [|
+                full
+                hard
+                full
+                hard
+                Items.glue 0.6f 0.6f 0.6f
+                Items.box 10.f
+                Glue Items.monospaceGlue
+                Items.box 9.f
+            |]
+
+        LineBreaker.breakLines (LineBreakOptions.Default 20.f) items
+        |> Array.map (fun l -> l.End, l.AdjustmentRatio)
+        |> shouldEqual [| 2, 0.f ; 4, 0.f ; 8, 0.f |]
+
+    [<Test>]
+    let ``Leading fill does not mask finite stretch after a forced line`` () =
+        let fill = Items.glue 0.f infinityf 0.f
+
+        let items =
+            [|
+                Items.box 5.f
+                fill
+                Items.forcedBreak ()
+                fill
+                Items.box 3.f
+                Items.glue 1.f 2.f 0.f
+                Items.box 4.f
+            |]
+
+        LineBreaker.breakLines (LineBreakOptions.Default 10.f) items
+        |> Array.map (fun l -> l.AdjustmentRatio)
+        |> shouldEqual [| 0.f ; 1.f |]
+
+    [<Test>]
+    let ``Discardable runs have bounded active alternatives`` () =
+        let box = Items.box 10.f
+
+        let items =
+            [|
+                box
+                for _ in 1..4000 do
+                    Glue Items.monospaceGlue
+                    Items.penalty 0.f 0.f false
+                box
+            |]
+
+        let watch = System.Diagnostics.Stopwatch.StartNew ()
+        let lines = LineBreaker.breakLines (LineBreakOptions.DefaultMonospace 10.f) items
+        watch.Stop ()
+        lines |> Array.map (fun line -> line.End) |> shouldEqual [| 2 ; items.Length |]
+        watch.ElapsedMilliseconds |> shouldBeSmallerThan 1500L
