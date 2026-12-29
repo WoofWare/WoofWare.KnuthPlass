@@ -14,29 +14,30 @@ type private BreakNode =
         WasFlagged : bool
     }
 
-/// Precomputed cumulative sums for efficient line computation
+/// Sum in double precision. A prefix can be much wider than a single line,
+/// and rounding it to single precision can make an exact fit look overfull.
 type private CumulativeSums =
     {
-        Width : float32[]
-        Stretch : float32[]
-        Shrink : float32[]
+        Width : float[]
+        Stretch : float[]
+        Shrink : float[]
     }
 
 [<Struct>]
 type internal WidthTriple =
     {
-        Width : float32
-        Stretch : float32
-        Shrink : float32
+        Width : float
+        Stretch : float
+        Shrink : float
     }
 
 [<RequireQualifiedAccess>]
 module internal WidthTriple =
     let zero : WidthTriple =
         {
-            Width = 0.0f
-            Stretch = 0.0f
-            Shrink = 0.0f
+            Width = 0.0
+            Stretch = 0.0
+            Shrink = 0.0
         }
 
     let inline add (a : WidthTriple) (b : WidthTriple) : WidthTriple =
@@ -57,15 +58,15 @@ module internal WidthTriple =
         match item with
         | Box box ->
             {
-                Width = box.Width
-                Stretch = 0.0f
-                Shrink = 0.0f
+                Width = float box.Width
+                Stretch = 0.0
+                Shrink = 0.0
             }
         | Glue glue ->
             {
-                Width = glue.Width
-                Stretch = glue.Stretch
-                Shrink = glue.Shrink
+                Width = float glue.Width
+                Stretch = float glue.Stretch
+                Shrink = float glue.Shrink
             }
         | Penalty _ -> zero
 
@@ -86,8 +87,7 @@ type private ActiveEntry =
 type private PrecomputedState =
     {
         Sums : CumulativeSums
-        WidthMinusShrink : float32[]
-        SuffixMinWidthMinusShrink : float32[]
+        FutureWidths : struct (float * float)[]
         ForcedBreakAhead : bool[]
     }
 
@@ -116,6 +116,16 @@ module LineBreaker =
     /// when s <= 0). We use infinity as a sentinel since it's never a valid adjustment ratio.
     let private noStretchRatio = Single.PositiveInfinity
 
+    // Measure intervals in double precision, then respect the resolution
+    // of the single-precision target. Keep the absolute tolerance near zero.
+    let private fitsExactly (target : float32) (width : float) =
+        float32 width = target || abs (float target - width) < 1e-6
+
+    let private minimumRatio = -1.0f - 1e-6f
+    // A ratio just below the cutoff can round up to minimumRatio. Allow
+    // one further representable step when bounding future compression.
+    let private maxCompression = -float(MathF.BitDecrement minimumRatio)
+
     let private computeCumulativeSums (items : Item[]) : CumulativeSums =
         let n = items.Length
         let width = Array.zeroCreate (n + 1)
@@ -128,11 +138,11 @@ module LineBreaker =
             shrink.[i + 1] <- shrink.[i]
 
             match items.[i] with
-            | Box b -> width.[i + 1] <- width.[i + 1] + b.Width
+            | Box b -> width.[i + 1] <- width.[i + 1] + float b.Width
             | Glue g ->
-                width.[i + 1] <- width.[i + 1] + g.Width
-                stretch.[i + 1] <- stretch.[i + 1] + g.Stretch
-                shrink.[i + 1] <- shrink.[i + 1] + g.Shrink
+                width.[i + 1] <- width.[i + 1] + float g.Width
+                stretch.[i + 1] <- stretch.[i + 1] + float g.Stretch
+                shrink.[i + 1] <- shrink.[i + 1] + float g.Shrink
             | Penalty _ -> ()
 
         {
@@ -141,24 +151,31 @@ module LineBreaker =
             Shrink = shrink
         }
 
+    // For signed shrink, min(width, width - shrink) is the narrowest
+    // possible line. Minimise both expressions separately over potential
+    // endpoints. Subtract the corresponding prefix only after taking
+    // each minimum, so opposite signed adjustments can still cancel.
+    let private futureWidths (items : Item[]) (sums : CumulativeSums) compression =
+        let n = items.Length
+        let bounds = Array.zeroCreate (n + 1)
+        let mutable natural = infinity
+        let mutable compressed = infinity
+
+        for j = n downto 0 do
+            natural <- min natural sums.Width.[j]
+            compressed <- min compressed (sums.Width.[j] - compression * sums.Shrink.[j])
+            bounds.[j] <- struct (natural, compressed)
+
+        bounds
+
+    let private minimumWidth (sums : CumulativeSums) compression startIdx (struct (natural, compressed)) =
+        min
+            (natural - sums.Width.[startIdx])
+            (compressed - (sums.Width.[startIdx] - compression * sums.Shrink.[startIdx]))
+
     let private computePrecomputedState (items : Item[]) : PrecomputedState =
         let n = items.Length
         let sums = computeCumulativeSums items
-
-        // Precompute width-minus-shrink to cheaply bound how small a line can ever be
-        // if we keep extending it. This lets us drop hopeless active nodes early.
-        let widthMinusShrink = Array.zeroCreate (n + 1)
-
-        for i = 0 to n do
-            widthMinusShrink.[i] <- sums.Width.[i] - sums.Shrink.[i]
-
-        let suffixMinWidthMinusShrink = Array.zeroCreate (n + 1)
-        let mutable runningMin = Single.PositiveInfinity
-
-        for i = n downto 0 do
-            let candidate = widthMinusShrink.[i]
-            runningMin <- min runningMin candidate
-            suffixMinWidthMinusShrink.[i] <- runningMin
 
         // Track whether there is an EXPLICIT forced break at or after each position.
         // This lets us preserve active nodes when an upcoming -infinity penalty could
@@ -208,8 +225,7 @@ module LineBreaker =
 
         {
             Sums = sums
-            WidthMinusShrink = widthMinusShrink
-            SuffixMinWidthMinusShrink = suffixMinWidthMinusShrink
+            FutureWidths = futureWidths items sums maxCompression
             ForcedBreakAhead = forcedBreakAhead
         }
 
@@ -231,10 +247,10 @@ module LineBreaker =
         if endIdx > 0 && endIdx <= itemsArray.Length then
             match itemsArray.[endIdx - 1] with
             | Glue g ->
-                actualWidth <- actualWidth - g.Width
-                totalStretch <- totalStretch - g.Stretch
-                totalShrink <- totalShrink - g.Shrink
-            | Penalty p -> actualWidth <- actualWidth + p.Width
+                actualWidth <- actualWidth - float g.Width
+                totalStretch <- totalStretch - float g.Stretch
+                totalShrink <- totalShrink - float g.Shrink
+            | Penalty p -> actualWidth <- actualWidth + float p.Width
             | _ -> ()
 
         // Exclude leading discardable items
@@ -243,28 +259,24 @@ module LineBreaker =
         while idx < endIdx && idx < itemsArray.Length do
             match itemsArray.[idx] with
             | Glue g ->
-                actualWidth <- actualWidth - g.Width
-                totalStretch <- totalStretch - g.Stretch
-                totalShrink <- totalShrink - g.Shrink
+                actualWidth <- actualWidth - float g.Width
+                totalStretch <- totalStretch - float g.Stretch
+                totalShrink <- totalShrink - float g.Shrink
                 idx <- idx + 1
             | Penalty _ -> idx <- idx + 1
             | _ -> idx <- endIdx
 
-        let diff = options.LineWidth - actualWidth
+        let diff = float options.LineWidth - actualWidth
 
         // Add RightSkip stretch to match the algorithm's break selection logic.
         // This ensures the displayed ratio reflects what the algorithm actually computed.
-        let effectiveStretch = totalStretch + options.RightSkip.Stretch
+        let effectiveStretch = totalStretch + float options.RightSkip.Stretch
 
-        // Use 1e-6f as epsilon for float32 "close enough to zero" comparisons.
-        // Float32 has ~7 significant digits (machine epsilon ~1.2e-7), so 1e-6f
-        // is appropriate for detecting "perfect fit" when differences may arise
-        // from accumulated floating-point errors.
-        if abs diff < 1e-6f then
+        if fitsExactly options.LineWidth actualWidth then
             0.0f
-        elif diff > 0.0f then
-            if effectiveStretch > 0.0f then
-                diff / effectiveStretch
+        elif diff > 0.0 then
+            if effectiveStretch > 0.0 then
+                float32 (diff / effectiveStretch)
             else
                 noStretchRatio
         // Clamp overfull lines to ratio -1.0.
@@ -272,8 +284,8 @@ module LineBreaker =
         // when there's no shrink available, so TeX doesn't actually produce a meaningful -1.0
         // ratio in that case. However, we need to return a usable value for our API, and -1.0
         // is a sensible convention meaning "maximally compressed / overfull".
-        else if totalShrink > 0.0f then
-            max -1.0f (diff / totalShrink)
+        else if totalShrink > 0.0 then
+            max -1.0f (float32 (diff / totalShrink))
         else
             // No shrink available but line is overfull: return -1.0 as our convention
             // for "maximally compressed". This provides a usable value rather than NaN/infinity.
@@ -433,8 +445,7 @@ module LineBreaker =
         trace (fun () -> $"=== Starting tryBreakLines: isFinalPass=%b{isFinalPass} ===")
         let n = items.Length
         let sums = precomputed.Sums
-        let widthMinusShrink = precomputed.WidthMinusShrink
-        let suffixMinWidthMinusShrink = precomputed.SuffixMinWidthMinusShrink
+        let bounds = precomputed.FutureWidths
         let forcedBreakAhead = precomputed.ForcedBreakAhead
 
         // Track the best node at each position for each fitness class.
@@ -631,30 +642,37 @@ module LineBreaker =
             if endIdx > 0 && endIdx <= items.Length then
                 match items.[endIdx - 1] with
                 | Glue g ->
-                    adjustedWidth <- adjustedWidth - g.Width
-                    adjustedStretch <- adjustedStretch - g.Stretch
-                    adjustedShrink <- adjustedShrink - g.Shrink
+                    adjustedWidth <- adjustedWidth - float g.Width
+                    adjustedStretch <- adjustedStretch - float g.Stretch
+                    adjustedShrink <- adjustedShrink - float g.Shrink
                 | Penalty p ->
                     // Penalty width IS included (e.g., hyphen width)
-                    adjustedWidth <- adjustedWidth + p.Width
+                    adjustedWidth <- adjustedWidth + float p.Width
                 | _ -> ()
 
-            let diff = options.LineWidth - adjustedWidth
+            let diff = float options.LineWidth - adjustedWidth
 
             // Add RightSkip stretch to provide baseline stretchability for single-word lines.
             // This prevents all underfull single-word lines from being treated as equally bad.
-            let totalStretch = adjustedStretch + options.RightSkip.Stretch
+            let totalStretch = adjustedStretch + float options.RightSkip.Stretch
 
             let ratio =
-                if abs diff < 1e-6f then
+                if fitsExactly options.LineWidth adjustedWidth then
                     ValueSome 0.0f
-                elif diff > 0.0f then
-                    if totalStretch > 0.0f then
-                        ValueSome (diff / totalStretch)
+                elif diff > 0.0 then
+                    if totalStretch > 0.0 then
+                        ValueSome (float32 (diff / totalStretch))
                     else
                         ValueSome noStretchRatio
-                elif adjustedShrink > 0.0f then
-                    ValueSome (diff / adjustedShrink)
+                elif adjustedShrink > 0.0 then
+                    // Apply the same resolution at maximum compression.
+                    if
+                        -diff > adjustedShrink
+                        && fitsExactly options.LineWidth (adjustedWidth - adjustedShrink)
+                    then
+                        ValueSome -1.f
+                    else
+                        ValueSome (float32 (diff / adjustedShrink))
                 else
                     ValueNone
 
@@ -703,10 +721,13 @@ module LineBreaker =
 
                         let ratioResult, actualWidth, _ = computeRatioFromTriple curActiveWidth i
 
-                        let minPossibleWidth = suffixMinWidthMinusShrink.[i] - widthMinusShrink.[prevPos]
+                        let minPossibleWidth = minimumWidth sums maxCompression prevPos bounds.[i]
 
                         let forcedBreakInTail = forcedBreakAhead.[prevPos]
-                        let noFutureFit = minPossibleWidth > options.LineWidth + 1e-9f
+
+                        let noFutureFit =
+                            minPossibleWidth > float options.LineWidth
+                            && not (fitsExactly options.LineWidth minPossibleWidth)
 
                         trace (fun () ->
                             let ratioStr =
@@ -725,7 +746,7 @@ module LineBreaker =
                         // Feasibility check: require ratio >= -1 AND badness <= tolerance.
                         // This applies on BOTH passes to maintain O(N) complexity.
                         // The artificial_demerits guard (elsewhere) handles rescue when needed.
-                        | ValueSome ratio when ratio >= -1.0f - 1e-6f && badness ratio <= options.Tolerance ->
+                        | ValueSome ratio when ratio >= minimumRatio && badness ratio <= options.Tolerance ->
                             // Feasibility: accept if non-overfull AND within tolerance
                             let fitness = fitnessClass ratio
                             let isLast = i = n
@@ -806,7 +827,7 @@ module LineBreaker =
                         // else: noFutureFit is false or forcedBreakInTail is true - keep the node active
                         | ValueSome ratio ->
                             // Ratio doesn't meet feasibility conditions (overfull or badness > tolerance)
-                            let isNonOverfull = ratio >= -1.0f - 1e-6f
+                            let isNonOverfull = ratio >= minimumRatio
 
                             trace (fun () ->
                                 $"    INFEASIBLE: ratio=%.4f{ratio} (>= -1: %b{isNonOverfull}), badness=%.2f{badness ratio} (<= tol: %b{badness ratio <= options.Tolerance}), noFutureFit=%b{noFutureFit}, forcedBreakInTail=%b{forcedBreakInTail}"
