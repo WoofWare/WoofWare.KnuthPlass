@@ -252,3 +252,11 @@ module PenaltyTests =
         // With high penalty: break at the non-flagged penalty (position 3) to avoid the hyphen penalty
         // End points to first item of next line, so End=3.
         linesHighPenalty.[0].End |> shouldEqual 3
+
+    [<Test>]
+    let ``Large finite penalties still permit an exact break`` () =
+        let items = [| Items.box 10.f ; Items.penalty 0.f 1e20f false ; Items.box 10.f |]
+
+        LineBreaker.breakLines (LineBreakOptions.Default 10.f) items
+        |> Array.map (fun line -> line.End, line.AdjustmentRatio)
+        |> shouldEqual [| (2, 0.f) ; (3, 0.f) |]

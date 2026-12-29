@@ -6,7 +6,7 @@ open System
 type private BreakNode =
     {
         Position : int
-        Demerits : float32
+        Demerits : float
         Ratio : float32
         /// -1 for a sentinel None
         PreviousNode : int
@@ -305,11 +305,14 @@ module LineBreaker =
         (prevWasFlagged : bool)
         (currIsFlagged : bool)
         (isLastLine : bool)
-        : float32
+        : float
         =
-        let bad = badness ratio
+        // Square in double precision so every finite single-precision penalty
+        // has a finite cost, including after accumulation over the paragraph.
+        let bad = float (badness ratio)
+        let penaltyCost = float penaltyCost
         // TeX formula (tex.web:16901): d := line_penalty + badness
-        let linePenalty = options.LinePenalty + bad
+        let linePenalty = float options.LinePenalty + bad
 
         // Compute base demerits according to TeX formula (tex.web:16901-16905):
         // - d := (line_penalty + badness)²
@@ -319,10 +322,10 @@ module LineBreaker =
         let mutable demerits =
             let baseDemerits = linePenalty * linePenalty
 
-            if penaltyCost = Single.NegativeInfinity then
+            if penaltyCost = Double.NegativeInfinity then
                 // Forced break (eject_penalty): no penalty term
                 baseDemerits
-            elif penaltyCost >= 0.0f then
+            elif penaltyCost >= 0.0 then
                 // Positive penalty: add penalty² (tex.web:16904)
                 baseDemerits + (penaltyCost * penaltyCost)
             else
@@ -331,7 +334,7 @@ module LineBreaker =
 
         // Penalty for consecutive flagged breaks (double hyphen)
         if prevWasFlagged && currIsFlagged then
-            demerits <- demerits + options.DoubleHyphenDemerits
+            demerits <- demerits + float options.DoubleHyphenDemerits
 
         // Penalty for fitness class mismatch (tex.web:16909)
         // TeX only adds adj_demerits when |fit_class - fitness(r)| > 1
@@ -339,7 +342,7 @@ module LineBreaker =
         let fitnessDiff = abs (int prevFitness - int currFitness)
 
         if fitnessDiff > 1 then
-            demerits <- demerits + options.AdjacentLooseTightDemerits
+            demerits <- demerits + float options.AdjacentLooseTightDemerits
 
         // Penalty for ending a paragraph with a hyphen.
         // We check prevWasFlagged (not currIsFlagged) because: the last line ends at the
@@ -347,7 +350,7 @@ module LineBreaker =
         // on the second-to-last line, detected by checking if the break that *starts* the
         // last line was flagged.
         if isLastLine && prevWasFlagged then
-            demerits <- demerits + options.FinalHyphenDemerits
+            demerits <- demerits + float options.FinalHyphenDemerits
 
         demerits
 
@@ -401,7 +404,7 @@ module LineBreaker =
         {
             PrevNodeIdx : int
             Ratio : float32
-            Demerits : float32
+            Demerits : float
         }
 
     /// Try to break a paragraph into lines.
@@ -454,7 +457,7 @@ module LineBreaker =
         nodes.Add
             {
                 Position = 0
-                Demerits = 0.0f
+                Demerits = 0.0
                 Ratio = 0.0f
                 PreviousNode = -1
                 Fitness = FitnessClass.Normal
@@ -925,7 +928,7 @@ module LineBreaker =
                         // Find the active node with lowest accumulated demerits.
                         // This node provides the "best" infeasible path to complete the paragraph.
                         let mutable bestNodeIdx = -1
-                        let mutable bestDemerits = Single.PositiveInfinity
+                        let mutable bestDemerits = Double.PositiveInfinity
                         let mutable rescueEntry = activeEntries.[activeHead].Next
 
                         while rescueEntry <> activeHead do
@@ -974,7 +977,7 @@ module LineBreaker =
                     if nodesToDeactivate.Count >= activeNodeCount && activeNodeCount > 0 then
                         // Find the entry with the lowest accumulated demerits
                         let mutable bestEntry = -1
-                        let mutable bestDemerits = Single.PositiveInfinity
+                        let mutable bestDemerits = Double.PositiveInfinity
 
                         for entry in nodesToDeactivate do
                             match activeEntries.[entry].Kind with
@@ -1080,7 +1083,7 @@ module LineBreaker =
 
         // Find best ending node
         let mutable bestEndIdx = -1
-        let mutable minV = Single.PositiveInfinity
+        let mutable minV = Double.PositiveInfinity
 
         for i = 0 to nodes.Count - 1 do
             let node = nodes.[i]
