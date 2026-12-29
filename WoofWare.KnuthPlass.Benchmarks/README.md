@@ -19,23 +19,23 @@ dotnet run -c Release
 
 ```bash
 # Run only LineBreakingBenchmarks
-dotnet run -c Release --filter *LineBreakingBenchmarks*
+dotnet run -c Release -- --filter '*LineBreakingBenchmarks*'
 
 # Run only LineWidthVariationBenchmarks
-dotnet run -c Release --filter *LineWidthVariationBenchmarks*
+dotnet run -c Release -- --filter '*LineWidthVariationBenchmarks*'
 
 # Run only RealWorldScenarioBenchmarks
-dotnet run -c Release --filter *RealWorldScenarioBenchmarks*
+dotnet run -c Release -- --filter '*RealWorldScenarioBenchmarks*'
 ```
 
 ### Run Specific Benchmark Methods
 
 ```bash
 # Run only the BreakLines method
-dotnet run -c Release --filter *BreakLines*
+dotnet run -c Release -- --filter '*.BreakLines'
 
 # Run only memory profiling benchmarks
-dotnet run -c Release --filter *MemoryProfile*
+dotnet run -c Release -- --filter '*MemoryProfile*'
 ```
 
 ## Benchmark Suites
@@ -53,7 +53,7 @@ Tests the core line breaking algorithm with varying paragraph sizes.
 
 ### LineWidthVariationBenchmarks
 
-Tests how different line widths (50, 100, 150, 200 units) affect performance with a fixed 1000-word paragraph.
+Tests how different line widths (50, 100, 150, 200 units) affect performance with a fixed 10000-word paragraph.
 
 **Purpose:** Understand how output constraints impact algorithm performance.
 

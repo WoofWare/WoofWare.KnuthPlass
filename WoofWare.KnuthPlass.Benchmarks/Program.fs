@@ -6,8 +6,9 @@ module Program =
 
     [<EntryPoint>]
     let main args =
-        let _ = BenchmarkRunner.Run<LineBreakingBenchmarks> ()
-        let _ = BenchmarkRunner.Run<LineWidthVariationBenchmarks> ()
-        let _ = BenchmarkRunner.Run<RealWorldScenarioBenchmarks> ()
+        let benchmarks =
+            BenchmarkSwitcher.FromAssembly typeof<LineBreakingBenchmarks>.Assembly
 
+        let args = if Array.isEmpty args then [| "--filter" ; "*" |] else args
+        benchmarks.Run args |> Seq.iter ignore
         0
