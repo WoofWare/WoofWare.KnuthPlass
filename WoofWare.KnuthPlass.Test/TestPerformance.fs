@@ -32,8 +32,7 @@ module TestPerformance =
         lines.Length |> shouldBeGreaterThan 1
 
     /// Ensure O(n) performance when items include a terminal forced break.
-    /// The forcedBreakAhead optimization must not count the terminal Penalty(-inf),
-    /// otherwise it prevents node deactivation and causes O(n²) behavior.
+    /// An explicit paragraph end must allow the same pruning as an implicit one.
     [<Test>]
     let ``Performance: Terminal forced break does not cause O(n²)`` () =
         let words = Array.init 500 (fun i -> $"word{i}")
@@ -64,7 +63,7 @@ module TestPerformance =
             itemsList.Add word
             itemsList.Add space
 
-        // Add terminal penalty (like Text.format does)
+        // Add an explicit terminal fill and penalty.
         itemsList.Add (Items.glue 0.0f System.Single.PositiveInfinity 0.0f)
         itemsList.Add (Items.forcedBreak ())
 
@@ -80,3 +79,15 @@ module TestPerformance =
         stopwatch.ElapsedMilliseconds |> shouldBeSmallerThan 2000L
 
         lines.Length |> shouldBeGreaterThan 1
+
+    [<Test>]
+    let ``A bare forced break does not retain the entire prefix`` () =
+        let word = Items.box 5.f
+        let space = Glue Items.monospaceGlue
+        let items = Array.init 8001 (fun i -> if i % 2 = 0 then word else space)
+        items.[7999] <- Items.forcedBreak ()
+        let stopwatch = System.Diagnostics.Stopwatch.StartNew ()
+        let lines = LineBreaker.breakLines (LineBreakOptions.DefaultMonospace 60.f) items
+        stopwatch.Stop ()
+        lines.Length |> shouldEqual 401
+        stopwatch.ElapsedMilliseconds |> shouldBeSmallerThan 1500L

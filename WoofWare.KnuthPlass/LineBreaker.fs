@@ -95,7 +95,6 @@ type private PrecomputedState =
     {
         Sums : CumulativeSums
         FutureWidths : struct (float * float * int)[]
-        ForcedBreakAhead : bool[]
         /// EffectiveStart.[p] is the index of the first Box at or after position p (or the
         /// paragraph end if there is none). A line starting at p only renders items from
         /// EffectiveStart.[p] onwards: leading glue and penalties are discardable (TeX's
@@ -307,52 +306,6 @@ module LineBreaker =
         let n = items.Length
         let sums = computeCumulativeSums items
 
-        // Track whether there is an EXPLICIT forced break at or after each position.
-        // This lets us preserve active nodes when an upcoming -infinity penalty could
-        // rescue an overfull line. The TERMINAL paragraph-end sequence (glue(0,inf,0) +
-        // penalty(-inf), added by Text.format or test helpers) is NOT counted here - it's
-        // handled by the rescue logic at forced breaks separately. This distinction is
-        // crucial for O(n) performance: if we counted the terminal paragraph-end forced
-        // break, forcedBreakInTail would be true for ALL positions, preventing node
-        // deactivation and causing O(n²) behavior.
-        //
-        // A Penalty(-inf) at position idx is the "terminal paragraph-end" (and should be
-        // skipped) if and only if:
-        // 1. It's at the last position (idx = n-1), AND
-        // 2. It's preceded by glue with infinite stretch (the paragraph-end marker)
-        //
-        // Any other Penalty(-inf) is an intentional mid-paragraph forced break.
-        let forcedBreakAhead : bool[] =
-            // Check if the last item is the terminal paragraph-end sequence
-            let isTerminalParagraphEnd =
-                n >= 2
-                && match items.[n - 1] with
-                   | Penalty p -> p.Cost = Single.NegativeInfinity
-                   | _ -> false
-                && match items.[n - 2] with
-                   | Glue g -> Single.IsPositiveInfinity g.Stretch
-                   | _ -> false
-
-            // Array indexed by position; arr.[pos] is true if there's a forced break
-            // at or after position pos (but before the terminal paragraph-end).
-            // We only need indices 0..n-1 since nodes at position n are end nodes
-            // and never become predecessors, but we allocate n+1 for simpler indexing.
-            let arr = Array.zeroCreate (n + 1)
-            let mutable seen = false
-
-            for idx = n - 1 downto 0 do
-                let isForced =
-                    match items.[idx] with
-                    | Penalty p when p.Cost = Single.NegativeInfinity ->
-                        // Skip only if this is the terminal paragraph-end sequence
-                        not (isTerminalParagraphEnd && idx = n - 1)
-                    | _ -> false
-
-                seen <- seen || isForced
-                arr.[idx] <- seen
-
-            arr
-
         let effectiveStart = Array.zeroCreate (n + 1)
         effectiveStart.[n] <- n
 
@@ -366,7 +319,6 @@ module LineBreaker =
         {
             Sums = sums
             FutureWidths = futureWidths items sums maxCompression (fun _ -> true)
-            ForcedBreakAhead = forcedBreakAhead
             EffectiveStart = effectiveStart
         }
 
@@ -491,7 +443,6 @@ module LineBreaker =
         let n = items.Length
         let sums = precomputed.Sums
         let bounds = precomputed.FutureWidths
-        let forcedBreakAhead = precomputed.ForcedBreakAhead
         let effectiveStart = precomputed.EffectiveStart
 
         // Track the best node at each position for each fitness class.
@@ -819,7 +770,6 @@ module LineBreaker =
                                 // The current endpoint has already been scored.
                                 minimumWidth sums maxCompression effStart bounds.[i]
 
-                        let forcedBreakInTail = not isFinalPass && forcedBreakAhead.[prevPos]
 
                         let noFutureFit =
                             minPossibleWidth > float options.LineWidth
@@ -844,7 +794,7 @@ module LineBreaker =
                                 | ValueSome r -> $"%.4f{r}"
                                 | ValueNone -> "None"
 
-                            $"  Considering break %d{prevPos}->%d{i}: ratio=%s{ratioStr}, width=%.2f{actualWidth}, isForced=%b{isForced}, forcedBreakInTail=%b{forcedBreakInTail}"
+                            $"  Considering break %d{prevPos}->%d{i}: ratio=%s{ratioStr}, width=%.2f{actualWidth}, isForced=%b{isForced}"
                         )
 
                         match ratioResult with
@@ -897,14 +847,14 @@ module LineBreaker =
                             // The artificial_demerits guard handles rescue when needed.
                             trace (fun () -> "    INFEASIBLE (ValueNone): no shrink available")
 
-                            if noFutureFit && not forcedBreakInTail then
+                            if noFutureFit then
                                 nodesToDeactivate.Add currentEntryIdx |> ignore
                         | ValueSome ratio ->
                             // Ratio doesn't meet feasibility conditions (overfull or badness > tolerance)
                             let isNonOverfull = ratio >= minimumRatio
 
                             trace (fun () ->
-                                $"    INFEASIBLE: ratio=%.4f{ratio} (>= -1: %b{isNonOverfull}), badness=%.2f{badness ratio} (<= tol: %b{badness ratio <= options.Tolerance}), noFutureFit=%b{noFutureFit}, forcedBreakInTail=%b{forcedBreakInTail}"
+                                $"    INFEASIBLE: ratio=%.4f{ratio} (>= -1: %b{isNonOverfull}), badness=%.2f{badness ratio} (<= tol: %b{badness ratio <= options.Tolerance}), noFutureFit=%b{noFutureFit}"
                             )
 
                             // On pass 2, if this break is non-overfull but high-badness, track it as a rescue candidate.
@@ -941,7 +891,7 @@ module LineBreaker =
                                                 Demerits = candidateDemerits
                                             }
 
-                            if noFutureFit && not isNonOverfull && not forcedBreakInTail then
+                            if noFutureFit && not isNonOverfull then
                                 nodesToDeactivate.Add currentEntryIdx |> ignore
                     | ActiveEntryKind.Sentinel -> entryIdx <- activeEntries.[entryIdx].Next
 
