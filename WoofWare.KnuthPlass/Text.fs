@@ -207,7 +207,7 @@ module Text =
 
     /// Formats text into paragraphs with line breaks using the Knuth-Plass algorithm.
     /// Returns the text with line breaks inserted at 'optimal' positions.
-    /// Newlines in the input are preserved as paragraph breaks (hard breaks).
+    /// CRLF, CR and LF are preserved as paragraph breaks and rendered using Environment.NewLine.
     ///
     /// By specifying `wordWidth`, `spaceWidth`, and `basePenalty` appropriately, you can get the string in a form
     /// that would render in any font.
@@ -226,7 +226,7 @@ module Text =
         (text : string)
         : string
         =
-        let normalizedText = text.Replace ("\r", "")
+        let normalizedText = text.Replace("\r\n", "\n").Replace ('\r', '\n')
 
         normalizedText.Split '\n'
         |> Seq.map (fun para -> formatParagraph options wordWidth spaceWidth basePenalty hyphenate para)
