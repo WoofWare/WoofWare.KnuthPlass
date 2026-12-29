@@ -437,16 +437,6 @@ module LineBreaker =
         let suffixMinWidthMinusShrink = precomputed.SuffixMinWidthMinusShrink
         let forcedBreakAhead = precomputed.ForcedBreakAhead
 
-        // Track the best node at each position for each fitness class.
-        // A value of IntMin means "not set".
-        let bestNodes = Array.create<int> (4 * (n + 1)) Int32.MinValue
-
-        let inline getBestNode (f : FitnessClass) (pos : int) =
-            bestNodes.[(n + 1) * int<FitnessClass> f + pos]
-
-        let inline setBestNode (f : FitnessClass) (pos : int) (v : int) =
-            bestNodes.[(n + 1) * int<FitnessClass> f + pos] <- v
-
         // All nodes for backtracking
         let nodes = ResizeArray<BreakNode> ()
 
@@ -460,8 +450,6 @@ module LineBreaker =
                 Fitness = FitnessClass.Normal
                 WasFlagged = false
             }
-
-        setBestNode FitnessClass.Normal 0 0
 
         // Active list of candidate predecessors
         let activeEntries = ResizeArray<ActiveEntry> ()
@@ -497,43 +485,30 @@ module LineBreaker =
         activeEntries.[activeHead].Prev <- activeHead
         activeEntries.[activeHead].Next <- activeHead
 
-        let nodeActiveEntry = ResizeArray<int> ()
-
-        let ensureNodeEntry (idx : int) =
-            while nodeActiveEntry.Count <= idx do
-                nodeActiveEntry.Add -1
-
         let appendActiveEntryForNode (nodeIdx : int) (nodePos : int) =
-            ensureNodeEntry nodeIdx
-
             let lastActiveIdx = activeEntries.[activeHead].Prev
 
-            let entryIdx =
-                if lastActiveIdx = activeHead then
+            if lastActiveIdx = activeHead then
+                let idx = addEntry (ActiveEntryKind.ActiveNode nodeIdx)
+                insertAfter activeHead idx
+            else
+                match activeEntries.[lastActiveIdx].Kind with
+                | ActiveEntryKind.ActiveNode prevNodeIdx ->
+                    let prevPos = nodes.[prevNodeIdx].Position
+
+                    let delta =
+                        {
+                            Width = sums.Width.[nodePos] - sums.Width.[prevPos]
+                            Stretch = sums.Stretch.[nodePos] - sums.Stretch.[prevPos]
+                            Shrink = sums.Shrink.[nodePos] - sums.Shrink.[prevPos]
+                        }
+
+                    let deltaIdx = addEntry (ActiveEntryKind.Delta delta)
+                    insertAfter lastActiveIdx deltaIdx
+
                     let idx = addEntry (ActiveEntryKind.ActiveNode nodeIdx)
-                    insertAfter activeHead idx
-                    idx
-                else
-                    match activeEntries.[lastActiveIdx].Kind with
-                    | ActiveEntryKind.ActiveNode prevNodeIdx ->
-                        let prevPos = nodes.[prevNodeIdx].Position
-
-                        let delta =
-                            {
-                                Width = sums.Width.[nodePos] - sums.Width.[prevPos]
-                                Stretch = sums.Stretch.[nodePos] - sums.Stretch.[prevPos]
-                                Shrink = sums.Shrink.[nodePos] - sums.Shrink.[prevPos]
-                            }
-
-                        let deltaIdx = addEntry (ActiveEntryKind.Delta delta)
-                        insertAfter lastActiveIdx deltaIdx
-
-                        let idx = addEntry (ActiveEntryKind.ActiveNode nodeIdx)
-                        insertAfter deltaIdx idx
-                        idx
-                    | _ -> failwith "Invariant violation: last active entry should always be an active node."
-
-            nodeActiveEntry.[nodeIdx] <- entryIdx
+                    insertAfter deltaIdx idx
+                | _ -> failwith "Invariant violation: last active entry should always be an active node."
 
         let mutable activeWidth = WidthTriple.zero
 
@@ -542,8 +517,7 @@ module LineBreaker =
                 ()
             else
                 match activeEntries.[entryIdx].Kind with
-                | ActiveEntryKind.ActiveNode nodeIdx ->
-                    nodeActiveEntry.[nodeIdx] <- -1
+                | ActiveEntryKind.ActiveNode _ ->
                     let prevIdx = activeEntries.[entryIdx].Prev
                     let nextIdx = activeEntries.[entryIdx].Next
 
@@ -576,10 +550,6 @@ module LineBreaker =
 
             while entryIdx <> activeHead do
                 let nextIdx = activeEntries.[entryIdx].Next
-
-                match activeEntries.[entryIdx].Kind with
-                | ActiveEntryKind.ActiveNode nodeIdx -> nodeActiveEntry.[nodeIdx] <- -1
-                | _ -> ()
 
                 activeEntries.[entryIdx].Prev <- -1
                 activeEntries.[entryIdx].Next <- -1
@@ -1029,45 +999,28 @@ module LineBreaker =
                     match pendingNodes.[fitnessIdx] with
                     | Some pending ->
                         let fitness = enum<FitnessClass> fitnessIdx
-                        let existingNodeIdx = getBestNode fitness i
 
-                        let shouldAdd =
-                            if existingNodeIdx = Int32.MinValue then
-                                true
-                            else
-                                pending.Demerits < nodes.[existingNodeIdx].Demerits
+                        let newNode =
+                            {
+                                Position = i
+                                Demerits = pending.Demerits
+                                Ratio = pending.Ratio
+                                PreviousNode = pending.PrevNodeIdx
+                                Fitness = fitness
+                                WasFlagged = isFlagged
+                            }
 
-                        if shouldAdd then
-                            if existingNodeIdx <> Int32.MinValue then
-                                let entry = nodeActiveEntry.[existingNodeIdx]
+                        trace (fun () ->
+                            $"  ADDING NODE at %d{i}: from %d{pending.PrevNodeIdx}, ratio=%.4f{pending.Ratio}, demerits=%.2f{pending.Demerits}, fitness=%d{int fitness}"
+                        )
 
-                                if entry <> -1 then
-                                    removeActiveEntry entry
+                        nodes.Add newNode
+                        let nodeIdx = nodes.Count - 1
 
-                            let newNode =
-                                {
-                                    Position = i
-                                    Demerits = pending.Demerits
-                                    Ratio = pending.Ratio
-                                    PreviousNode = pending.PrevNodeIdx
-                                    Fitness = fitness
-                                    WasFlagged = isFlagged
-                                }
-
-                            trace (fun () ->
-                                $"  ADDING NODE at %d{i}: from %d{pending.PrevNodeIdx}, ratio=%.4f{pending.Ratio}, demerits=%.2f{pending.Demerits}, fitness=%d{int fitness}"
-                            )
-
-                            nodes.Add newNode
-                            let nodeIdx = nodes.Count - 1
-                            setBestNode fitness i nodeIdx
-                            ensureNodeEntry nodeIdx
-                            nodeActiveEntry.[nodeIdx] <- -1
-
-                            if isForced then
-                                newlyCreatedNodes.Add nodeIdx
-                            else
-                                appendActiveEntryForNode nodeIdx i
+                        if isForced then
+                            newlyCreatedNodes.Add nodeIdx
+                        else
+                            appendActiveEntryForNode nodeIdx i
                     | None -> ()
 
                 if isForced then
