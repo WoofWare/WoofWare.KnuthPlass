@@ -117,9 +117,10 @@ type Line =
         /// The adjustment ratio is negative, equal to (desired length - actual length) / (total glue shrinkability),
         /// if the line was too long so we needed to shrink the glues.
         ///
-        /// Both total-stretchability and total-shrinkability must be strictly positive for this ratio to have any
-        /// meaning; the paper does not define the adjustment ratio if stretching (resp. shrinking) was required and
-        /// the total stretchability (resp. shrinkability) was nonpositive.
+        /// Total stretch includes RightSkip.Stretch. A short line without positive stretch returns positive
+        /// infinity. Infinite stretch absorbs the shortfall with ratio zero.
+        /// The ratio is clamped to -1 when a line is too long even after all available shrink is used,
+        /// including when no shrink is available. A ratio of -1 can therefore also indicate overflow.
         ///
         /// The Knuth-Plass algorithm adjusts the width of all glues proportionally by adding to the glue
         /// a width of "adjustment ratio for line * stretch/shrinkability of that glue".
@@ -157,11 +158,12 @@ type LineBreakOptions =
     {
         /// Target width for each line
         LineWidth : float32
-        /// Badness threshold for applying the quadratic tolerance penalty (badness = 100 * |ratio|^3).
-        /// Typical values: 1-3 for strict, 10 for moderate. Higher values delay the penalty and let looser lines survive.
+        /// Maximum admissible badness on the first pass (100 * |ratio|³, capped at 10000).
+        /// If no layout fits, the final pass can use breaks above this threshold to avoid overflow.
+        /// The default is 200, corresponding to an adjustment ratio of approximately 1.26.
         Tolerance : float32
         /// <summary>Added to badness in demerits calculation (tex.web:16901).</summary>
-        /// <remarks>TeX's default is 10. The demerits formula is: (LinePenalty + badness)² + penalty²</remarks>
+        /// <remarks>TeX's default is 10. The base cost is (LinePenalty + badness)². Finite penalties add or subtract their squared cost.</remarks>
         LinePenalty : float32
         /// Penalty for consecutive lines of very different tightness (fitness diff > 1)
         AdjacentLooseTightDemerits : float32
