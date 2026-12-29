@@ -29,38 +29,28 @@ We don't really give you any help for this beyond `LineBreaker.breakLines`; feel
 You'll need these primitives if you want to do more advanced things like specifying spaces which *can't* be broken (for example, TeX's `&` operator, a non-breaking whitespace).
 
 ```fsharp
-let text =
-    Assembly.readEmbeddedResource "publicdomain.jekyll_and_hyde.txt"
-    |> fun s -> s.Replace("\r", "").Replace ("\n", " ")
+open WoofWare.KnuthPlass
 
-// For monospace output (e.g. terminal), use DefaultMonospace options and monospaceGlue
-let noHyphenation (_: string) = FilteredPriorities.unfiltered [||]
+let text = "The quick brown fox jumps over the lazy dog."
+let noHyphenation (_ : string) = FilteredPriorities.unfiltered [||]
+
 Text.format
-    (LineBreakOptions.DefaultMonospace 80.0f)
+    (LineBreakOptions.DefaultMonospace 20.0f)
     Text.defaultWordWidth
     Items.monospaceGlue
     Hyphenation.DEFAULT_PENALTY
     noHyphenation
     text
 
-// Result:
-@"Mr. Utterson the lawyer was a man of a rugged countenance that was never lighted
-by a smile; cold, scanty and embarrassed in discourse; backward in sentiment;
-lean, long, dusty, dreary and yet somehow lovable. At friendly meetings, and
-when the wine was to his taste, something eminently human beaconed from his eye;
-something indeed which never found its way into his talk, but which spoke not
-only in these silent symbols of the after-dinner face, but more often and loudly
-in the acts of his life. He was austere with himself; drank gin when he was
-alone, to mortify a taste for vintages; and though he enjoyed the theatre, had
-not crossed the doors of one for twenty years. But he had an approved tolerance
-for others; sometimes wondering, almost with envy, at the high pressure of
-spirits involved in their misdeeds; and in any extremity inclined to help rather
-than to reprove. “I incline to Cain’s heresy,” he used to say quaintly: “I let
-my brother go to the devil in his own way.” In this character, it was frequently
-his fortune to be the last reputable acquaintance and the last good influence in
-the lives of downgoing men. And to such as these, so long as they came about his
-chambers, he never marked a shade of change in his demeanour."
+// The quick brown fox
+// jumps over the lazy
+// dog.
 ```
+
+For a terminal with fixed-width spaces, pair `DefaultMonospace` with `Items.monospaceGlue`.
+`Text.format` collapses runs of spaces and drops leading and trailing spaces.
+It emits a single space between words even if the supplied glue allows shrinking.
+For rendering adjusted spacing, use the item API and each line's adjustment ratio.
 
 ## Status
 
