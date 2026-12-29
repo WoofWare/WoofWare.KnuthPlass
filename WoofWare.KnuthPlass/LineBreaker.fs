@@ -212,7 +212,7 @@ module LineBreaker =
                 let past, extra =
                     match items.[j - 1] with
                     | Glue _ -> j - 1, 0.0
-                    | Penalty p -> j, float p.Width
+                    | Penalty p when not (Single.IsPositiveInfinity p.Cost) -> j, float p.Width
                     | _ -> j, 0.0
 
                 let width = sums.Width.[past] + extra
@@ -312,7 +312,7 @@ module LineBreaker =
                 actualWidth <- actualWidth - float g.Width
                 totalStretch <- totalStretch - float g.Stretch
                 totalShrink <- totalShrink - float g.Shrink
-            | Penalty p -> actualWidth <- actualWidth + float p.Width
+            | Penalty p when not (Single.IsPositiveInfinity p.Cost) -> actualWidth <- actualWidth + float p.Width
             | _ -> ()
 
         // Exclude leading discardable items
@@ -666,8 +666,9 @@ module LineBreaker =
                     adjustedWidth <- adjustedWidth - float g.Width
                     adjustedStretch <- adjustedStretch - float g.Stretch
                     adjustedShrink <- adjustedShrink - float g.Shrink
-                | Penalty p ->
-                    // Penalty width IS included (e.g., hyphen width)
+                | Penalty p when not (Single.IsPositiveInfinity p.Cost) ->
+                    // A forbidden final penalty is passed over on the way
+                    // to the implicit paragraph end. Its hyphen is unused.
                     adjustedWidth <- adjustedWidth + float p.Width
                 | _ -> ()
 
