@@ -106,6 +106,9 @@ module Text =
                 if i < words.Length - 1 then
                     result.Add (Glue spaceWidth)
 
+            // The fill belongs to the last line. A break here would leave just the
+            // forced penalty on a new, empty line when the last word overflows.
+            result.Add (Items.penalty 0.0f Single.PositiveInfinity false)
             result.Add (Items.glue 0.0f Single.PositiveInfinity 0.0f)
             result.Add (Items.forcedBreak ())
             struct (result.ToArray (), wordParts)
