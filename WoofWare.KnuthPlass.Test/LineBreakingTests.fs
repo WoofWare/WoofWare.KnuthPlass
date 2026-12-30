@@ -185,3 +185,18 @@ module LineBreakingTests =
 
         // Verify Line 1 uses the non-trailing glue's shrink
         (abs (lines.[0].AdjustmentRatio - -0.625f)) < 0.02f |> shouldEqual true
+
+    [<TestCase(0)>]
+    [<TestCase(1)>]
+    [<TestCase(2)>]
+    let ``A final oversized word preserves the exact number of hard breaks`` (count : int) =
+        let text = "abcdef" + String.replicate count System.Environment.NewLine
+
+        Text.format
+            (LineBreakOptions.DefaultMonospace 5.0f)
+            Text.defaultWordWidth
+            Items.monospaceGlue
+            Hyphenation.DEFAULT_PENALTY
+            TestHelpers.noHyphenation
+            text
+        |> shouldEqual text
