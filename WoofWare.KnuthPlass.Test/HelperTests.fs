@@ -265,3 +265,23 @@ module HelperTests =
         let filtered = FilteredPriorities.fromLiangEnglish 3 priorities
 
         FilteredPriorities.value filtered |> shouldEqual [| 0uy ; 0uy |]
+
+    [<Test>]
+    let ``Filtered priorities remain stable when caller reuses buffers`` () =
+        let raw = [| 1uy ; 1uy ; 1uy ; 1uy |]
+        let filtered = FilteredPriorities.fromLiangEnglish 5 raw
+        // fromLiang's documented in-place filtering is preserved.
+        raw |> shouldEqual [| 0uy ; 1uy ; 0uy ; 0uy |]
+        Array.fill raw 0 raw.Length 1uy
+        let view = FilteredPriorities.value filtered
+        Array.fill view 0 view.Length 3uy
+
+        Hyphenation.prioritiesToPoints 50.f filtered
+        |> shouldEqual [| struct (2, 50.f) |]
+
+    [<Test>]
+    let ``Unfiltered priorities snapshot their input`` () =
+        let raw = [| 1uy |]
+        let priorities = FilteredPriorities.unfiltered raw
+        raw.[0] <- 0uy
+        FilteredPriorities.value priorities |> shouldEqual [| 1uy |]

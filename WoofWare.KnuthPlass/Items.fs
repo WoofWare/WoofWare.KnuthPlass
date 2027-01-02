@@ -18,7 +18,7 @@ module FilteredPriorities =
     /// Apply min-length constraints to raw Liang priorities.
     /// </summary>
     /// <remarks>
-    /// WARNING: This function mutates the input array for efficiency.
+    /// WARNING: This function mutates the input array and snapshots the filtered priorities.
     /// If you need to preserve the original priorities, copy the array before calling.
     /// </remarks>
     /// <param name="leftMin">Minimum characters before the hyphen.</param>
@@ -43,12 +43,13 @@ module FilteredPriorities =
                 priorities.[i] <- 0uy
 
         {
-            Priorities = priorities
+            Priorities = Array.copy priorities
         }
 
     /// <summary>
     /// Apply English TeX defaults (lefthyphenmin=2, righthyphenmin=3) to raw Liang priorities.
     /// </summary>
+    /// <remarks>Mutates the input array in place, then snapshots the result.</remarks>
     /// <param name="wordLength">Length of the word being hyphenated.</param>
     /// <param name="priorities">Raw priority array from Liang hyphenation.</param>
     let fromLiangEnglish (wordLength : int) (priorities : byte array) : FilteredPriorities =
@@ -61,18 +62,19 @@ module FilteredPriorities =
     /// Use this when you've already applied filtering, or when you explicitly want
     /// to allow hyphenation at any position indicated by the Liang algorithm.
     /// </remarks>
-    /// <param name="priorities">Priority array to use as-is.</param>
+    /// <param name="priorities">Priority array to copy without filtering.</param>
     let unfiltered (priorities : byte array) : FilteredPriorities =
         {
-            Priorities = priorities
+            Priorities = Array.copy priorities
         }
 
-    /// Get the underlying priorities array.
-    /// Returns an empty array if the struct was default-initialized.
-    let value (fp : FilteredPriorities) : byte array =
+    let internal asArray (fp : FilteredPriorities) : byte array =
         match fp.Priorities with
         | null -> Array.empty
         | arr -> arr
+
+    /// Obtain a copy of the priorities, or an empty array for a default-initialized value.
+    let value (fp : FilteredPriorities) : byte array = asArray fp |> Array.copy
 
 /// Utilities for working with hyphenation data.
 [<RequireQualifiedAccess>]
@@ -91,7 +93,7 @@ module Hyphenation =
     /// <param name="penalty">Penalty to apply at each valid hyphenation point.</param>
     /// <param name="priorities">Filtered priority array.</param>
     let prioritiesToPoints (penalty : float32) (priorities : FilteredPriorities) : struct (int * float32) array =
-        let priorities = FilteredPriorities.value priorities
+        let priorities = FilteredPriorities.asArray priorities
         let result = ResizeArray ()
 
         for i = 0 to priorities.Length - 1 do
