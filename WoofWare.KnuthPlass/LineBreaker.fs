@@ -164,6 +164,52 @@ module LineBreaker =
             Shrink = shrink
         }
 
+    /// In Knuth-Plass/TeX, we can break at the following positions (tex.web references):
+    /// 0. Start of paragraph (tex.web:16999-17035 creates an active breakpoint here)
+    /// 1. After glue that follows a box (tex.web:17109-17118, 16969-16971)
+    /// 2. At any penalty with finite cost (tex.web:16350-16408)
+    /// 3. At the end of the paragraph
+    let isValidBreakpoint (itemsArray : Item array) (idx : int) : bool =
+        if idx = 0 then
+            true // Start of paragraph (tex.web:16999-17035)
+        elif idx = itemsArray.Length then
+            true // End of paragraph - always a valid breakpoint
+        elif idx > 0 && idx < itemsArray.Length then
+            // Look at the item just before this position
+            match itemsArray.[idx - 1] with
+            | Glue _ ->
+                // Can break after glue, but only if preceded by a box (tex.web:17109-17118)
+                // "If |type(cur_p)=glue_node| then |cur_p| is a legal breakpoint
+                // if and only if |auto_breaking| is true and |prev_p| does not
+                // point to a glue node, penalty node, explicit kern node, or math node"
+                // Note: TeX only looks backward, not forward. If multiple glues follow a box,
+                // only the first one is a legal breakpoint. Subsequent glues at line start
+                // are pruned later (tex.web:17297, 17304).
+                if idx >= 2 then
+                    match itemsArray.[idx - 2] with
+                    | Box _ -> true
+                    | _ -> false // Glue not preceded by Box
+                else
+                    false // At position 1, glue at position 0 has no preceding box
+            | Penalty p ->
+                // Can break at penalty only if cost < infinity (tex.web:16407-16408)
+                // "if abs(pi)>=inf_penalty then if pi>0 then return"
+                not (Single.IsPositiveInfinity p.Cost)
+            | Box _ -> false // Cannot break after a box
+        else
+            false
+
+    let private getPenaltyAt (itemsArray : Item array) (idx : int) : float32 * bool =
+        if idx >= itemsArray.Length then
+            // End of paragraph - implicit forced break (TeX behavior)
+            Single.NegativeInfinity, false
+        elif idx > 0 then
+            match itemsArray.[idx - 1] with
+            | Penalty p -> p.Cost, p.Flagged
+            | _ -> 0.0f, false
+        else
+            0.0f, false
+
     // Subtracting two large compressed prefixes can lose the last few
     // bits of a line. Round each operation outwards for pruning only.
     let private lowerCompressed compression width shrink =
@@ -179,7 +225,7 @@ module LineBreaker =
             Math.BitIncrement (width - Math.BitDecrement (compression * shrink))
 
     // For signed shrink, min(width, width - shrink) is the narrowest
-    // possible line. Minimise both expressions separately over potential
+    // possible line. Minimise both expressions separately over *legal*
     // endpoints. Subtract the corresponding prefix only after taking
     // each minimum, so opposite signed adjustments can still cancel.
     let private futureWidths (items : Item[]) (sums : CumulativeSums) compression =
@@ -188,10 +234,35 @@ module LineBreaker =
         let mutable natural = infinity
         let mutable compressed = infinity
 
-        for j = n downto 0 do
-            natural <- min natural sums.Width.[j]
-            compressed <- min compressed (lowerCompressed compression sums.Width.[j] sums.Shrink.[j])
-            bounds.[j] <- struct (natural, compressed)
+        for j = n downto 1 do
+            if isValidBreakpoint items j then
+                let past, extra =
+                    match items.[j - 1] with
+                    | Glue _ -> j - 1, 0.0
+                    | Penalty p -> j, float p.Width
+                    | _ -> j, 0.0
+
+                // A positive discretionary width disappears if we skip
+                // this break. Keep that unbroken prefix eligible. Rescue
+                // comparisons use actual endpoint widths.
+                let extra =
+                    if compression = 1.0 || fst (getPenaltyAt items j) = Single.NegativeInfinity then
+                        extra
+                    else
+                        min 0.0 extra
+
+                let width = sums.Width.[past] + extra
+                let shrunk = lowerCompressed compression width sums.Shrink.[past]
+
+                if fst (getPenaltyAt items j) = Single.NegativeInfinity then
+                    // A candidate cannot cross a mandatory break.
+                    natural <- width
+                    compressed <- shrunk
+                else
+                    natural <- min natural width
+                    compressed <- min compressed shrunk
+
+            bounds.[j - 1] <- struct (natural, compressed)
 
         bounds
 
@@ -390,52 +461,6 @@ module LineBreaker =
             demerits <- demerits + options.FinalHyphenDemerits
 
         demerits
-
-    /// In Knuth-Plass/TeX, we can break at the following positions (tex.web references):
-    /// 0. Start of paragraph (tex.web:16999-17035 creates an active breakpoint here)
-    /// 1. After glue that follows a box (tex.web:17109-17118, 16969-16971)
-    /// 2. At any penalty with finite cost (tex.web:16350-16408)
-    /// 3. At the end of the paragraph
-    let isValidBreakpoint (itemsArray : Item array) (idx : int) : bool =
-        if idx = 0 then
-            true // Start of paragraph (tex.web:16999-17035)
-        elif idx = itemsArray.Length then
-            true // End of paragraph - always a valid breakpoint
-        elif idx > 0 && idx < itemsArray.Length then
-            // Look at the item just before this position
-            match itemsArray.[idx - 1] with
-            | Glue _ ->
-                // Can break after glue, but only if preceded by a box (tex.web:17109-17118)
-                // "If |type(cur_p)=glue_node| then |cur_p| is a legal breakpoint
-                // if and only if |auto_breaking| is true and |prev_p| does not
-                // point to a glue node, penalty node, explicit kern node, or math node"
-                // Note: TeX only looks backward, not forward. If multiple glues follow a box,
-                // only the first one is a legal breakpoint. Subsequent glues at line start
-                // are pruned later (tex.web:17297, 17304).
-                if idx >= 2 then
-                    match itemsArray.[idx - 2] with
-                    | Box _ -> true
-                    | _ -> false // Glue not preceded by Box
-                else
-                    false // At position 1, glue at position 0 has no preceding box
-            | Penalty p ->
-                // Can break at penalty only if cost < infinity (tex.web:16407-16408)
-                // "if abs(pi)>=inf_penalty then if pi>0 then return"
-                not (Single.IsPositiveInfinity p.Cost)
-            | Box _ -> false // Cannot break after a box
-        else
-            false
-
-    let private getPenaltyAt (itemsArray : Item array) (idx : int) : float32 * bool =
-        if idx >= itemsArray.Length then
-            // End of paragraph - implicit forced break (TeX behavior)
-            Single.NegativeInfinity, false
-        elif idx > 0 then
-            match itemsArray.[idx - 1] with
-            | Penalty p -> p.Cost, p.Flagged
-            | _ -> 0.0f, false
-        else
-            0.0f, false
 
     type private PendingCandidate =
         {

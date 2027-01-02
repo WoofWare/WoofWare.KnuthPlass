@@ -9,6 +9,23 @@ open FsUnitTyped
 [<TestFixture>]
 module BugReproductionTests =
 
+    [<TestCase(true)>]
+    [<TestCase(false)>]
+    let ``Pruning preserves exact fits with signed widths and shrink`` (negativePenaltyWidth : bool) =
+        let optional width = Items.penalty width 0.f false
+
+        let middle =
+            if negativePenaltyWidth then
+                [| Items.box 5.f ; optional 0.f ; Items.box 1.f ; optional -2.f |]
+            else
+                [| Items.box 1.f ; Items.glue 1.f 0.f -5.f ; Items.box 2.f ; optional 0.f |]
+
+        let items = [| Items.box 6.f ; optional 4.f ; yield! middle ; Items.box 10.f |]
+
+        LineBreaker.breakLines (LineBreakOptions.Default 10.f) items
+        |> Array.map (fun line -> line.End, line.AdjustmentRatio)
+        |> shouldEqual [| (6, 0.f) ; (7, 0.f) |]
+
     // 1. The "Break Point Glue" Calculation Error
     // This is covered by your existing test: ``Hyphenation is preferred when trailing glue cannot stretch``
     // However, here is a direct width verification test.
@@ -181,3 +198,65 @@ module BugReproductionTests =
         // Both lines should have reasonable adjustment ratios (not overfull)
         lines.[0].AdjustmentRatio |> shouldBeGreaterThan -1.0f
         lines.[1].AdjustmentRatio |> shouldBeGreaterThan -1.0f
+
+    [<Test>]
+    let ``An unreachable negative width cannot suppress a necessary break`` () =
+        let items =
+            [|
+                Items.box 11.f
+                Items.glue 0.f 0.f 0.f
+                Items.penalty -1.f infinityf false
+                Items.box 10.f
+            |]
+
+        LineBreaker.breakLines (LineBreakOptions.Default 10.f) items
+        |> Array.map (fun l -> l.End)
+        |> shouldEqual [| 2 ; 4 |]
+
+    [<Test>]
+    let ``Opposite signed shrink cancels in the pruning bound`` () =
+        let block =
+            [| Items.box 10.f ; Items.glue 0.f 0.f -10.f ; Items.glue 0.f 0.f 10.f |]
+
+        let items = Array.init 12000 (fun i -> block.[i % block.Length])
+        let watch = System.Diagnostics.Stopwatch.StartNew ()
+        let lines = LineBreaker.breakLines (LineBreakOptions.Default 10.f) items
+        watch.Stop ()
+        lines.Length |> shouldEqual 4000
+        watch.ElapsedMilliseconds |> shouldBeSmallerThan 2000L
+
+    [<Test>]
+    let ``An oversized final word preserves earlier underfull breaks`` () =
+        let words = List.replicate 50 "word" @ [ "xxxxxxx" ]
+
+        let lines =
+            Text.format
+                (LineBreakOptions.Default 6.f)
+                Text.defaultWordWidth
+                (Items.defaultGlue 1.f)
+                50.f
+                TestHelpers.noHyphenation
+                (String.concat " " words)
+            |> fun text -> text.Split (System.Environment.NewLine)
+
+        lines.Length |> shouldBeGreaterThan 48
+        String.concat " " lines |> shouldEqual (String.concat " " words)
+
+    [<Test>]
+    let ``A discretionary hyphen cannot swallow a fitting previous word`` () =
+        let hyphenate word =
+            if word = "abcdefgh" then
+                FilteredPriorities.unfiltered [| 0uy ; 0uy ; 0uy ; 0uy ; 1uy ; 0uy ; 0uy |]
+            else
+                TestHelpers.noHyphenation word
+
+        let text =
+            Text.format
+                (LineBreakOptions.DefaultMonospace 5.f)
+                Text.defaultWordWidth
+                Items.monospaceGlue
+                50.f
+                hyphenate
+                "hello abcdefgh world"
+
+        text.Split(System.Environment.NewLine).[0] |> shouldEqual "hello"
