@@ -212,8 +212,11 @@ module Text =
     /// Returns the text with line breaks inserted at 'optimal' positions.
     /// Newlines in the input are preserved as paragraph breaks (hard breaks).
     ///
-    /// By specifying `wordWidth`, `spaceWidth`, and `basePenalty` appropriately, you can get the string in a form
-    /// that would render in any font.
+    /// Leading and trailing spaces are removed and runs of spaces collapse to a single space.
+    /// Each retained space is rendered as one literal space. Use glue with zero shrink for fixed
+    /// spacing, since the solver can otherwise fit lines by shrinking spaces in its model.
+    /// Hyphenatable words are measured one fragment at a time. Fragment widths should add
+    /// up to the width of the unbroken word.
     ///
     /// The `hyphenate` function should return FilteredPriorities (use FilteredPriorities.fromLiangEnglish for
     /// English text, or FilteredPriorities.unfiltered to opt out of min-length filtering).
