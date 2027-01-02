@@ -408,8 +408,7 @@ module PropertyTests =
 
     [<Test>]
     let ``Forced breaks are always respected`` () =
-        let property (spec : ParagraphSpec) (lineWidth : float32) =
-            let items = ParagraphSpec.compile spec
+        let property (items : Item[]) (lineWidth : float32) =
             let options = LineBreakOptions.Default lineWidth
             let lines = LineBreaker.breakLines options items
 
@@ -427,17 +426,32 @@ module PropertyTests =
             // All line ends that correspond to valid items
             let lineEnds = lines |> Array.map (fun l -> l.End) |> Set.ofArray
 
+            // Exercise at least one interior forced break in every case.
+            forcedPositions.Count |> shouldBeGreaterThan 1
             // Every forced break position must appear as a line end
             for forcedPos in forcedPositions do
                 if forcedPos <= items.Length then
                     Set.contains forcedPos lineEnds |> shouldEqual true
 
-        let arb =
-            ParagraphGen.genTestCase
-            |> Gen.map (fun (_, spec, lineWidth) -> spec, lineWidth)
-            |> Arb.fromGen
+        let cases =
+            gen {
+                // Every generated paragraph ends in a mandatory break. Concatenating
+                // at least two puts one or more of those breaks in the interior.
+                let! count = Gen.choose (2, 4)
+                let! paragraphs = Gen.listOfLength count ParagraphGen.genTestCase
+                let _, _, lineWidth = paragraphs.Head
 
-        let prop = Prop.forAll arb (fun (spec, lineWidth) -> property spec lineWidth)
+                let items =
+                    paragraphs
+                    |> List.map (fun (_, spec, _) -> ParagraphSpec.compile spec)
+                    |> Array.concat
+
+                return items, lineWidth
+            }
+
+        let prop =
+            Prop.forAll (Arb.fromGen cases) (fun (items, lineWidth) -> property items lineWidth)
+
         Check.One (FsCheckConfig.config, prop)
 
     // ============================================================================
