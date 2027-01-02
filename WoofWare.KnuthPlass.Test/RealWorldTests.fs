@@ -229,3 +229,14 @@ chambers, he never marked a shade of change in his demeanour."
                     TestHelpers.everywhereHyphenation
                     text
         }
+
+    [<Test>]
+    let ``Preserve mixed and consecutive hard breaks including lone carriage returns`` () =
+        Text.format
+            (LineBreakOptions.DefaultMonospace 10.0f)
+            Text.defaultWordWidth
+            Items.monospaceGlue
+            Hyphenation.DEFAULT_PENALTY
+            TestHelpers.noHyphenation
+            "\rab\rcd\r\n\nef\r"
+        |> shouldEqual (String.concat System.Environment.NewLine [ "" ; "ab" ; "cd" ; "" ; "ef" ; "" ])
