@@ -20,53 +20,38 @@ module Text =
     [<Literal>]
     let SPACE_WIDTH = 1.0f
 
-    /// Split a word at the given hyphenation points (positions).
-    let private splitAtPoints (word : string) (points : struct (int * float32) array) : string array =
-        if points.Length = 0 then
-            [| word |]
-        else
-            // Filter to valid range, sort, dedupe
-            let validPoints =
-                points
-                |> Array.filter (fun struct (pos, _) -> pos > 0 && pos < word.Length)
-                |> Array.sortBy (fun struct (pos, _) -> pos)
-                |> Array.distinctBy (fun struct (pos, _) -> pos)
-
-            if validPoints.Length = 0 then
-                [| word |]
-            else
-                let result = ResizeArray ()
-                let mutable lastIdx = 0
-
-                for struct (pos, _) in validPoints do
-                    result.Add (word.Substring (lastIdx, pos - lastIdx))
-                    lastIdx <- pos
-
-                result.Add (word.Substring lastIdx)
-                result.ToArray ()
-
-    /// Split a word into fragments based on hyphenation, returning both fragments and their penalty values.
+    /// Liang offsets index UTF-16 code units. Keep only offsets between complete
+    /// text elements, including when a callback allows every possible break.
     let private computeWordParts
         (basePenalty : float32)
         (hyphenate : string -> FilteredPriorities)
         (word : string)
         : struct (string array * float32 array)
         =
-        let priorities = hyphenate word
-        let points = Hyphenation.prioritiesToPoints basePenalty priorities
-        let fragments = splitAtPoints word points
+        let points = hyphenate word |> Hyphenation.prioritiesToPoints basePenalty
 
-        let penalties =
-            if fragments.Length = 1 then
-                [||]
-            else
-                points
-                |> Array.filter (fun struct (pos, _) -> pos > 0 && pos < word.Length)
-                |> Array.sortBy (fun struct (pos, _) -> pos)
-                |> Array.distinctBy (fun struct (pos, _) -> pos)
-                |> Array.map (fun struct (_, pen) -> pen)
+        if points.Length = 0 then
+            struct ([| word |], [||])
+        else
+            // Both sequences are strictly increasing. Walk them together so the
+            // fragments and their penalties always use the same boundaries.
+            let boundaries = StringInfo.ParseCombiningCharacters word
+            let fragments = ResizeArray<string> ()
+            let penalties = ResizeArray<float32> ()
+            let mutable boundary = 1
+            let mutable start = 0
 
-        struct (fragments, penalties)
+            for struct (pos, penalty) in points do
+                while boundary < boundaries.Length && boundaries.[boundary] < pos do
+                    boundary <- boundary + 1
+
+                if boundary < boundaries.Length && boundaries.[boundary] = pos then
+                    fragments.Add (word.Substring (start, pos - start))
+                    penalties.Add penalty
+                    start <- pos
+
+            fragments.Add (word.Substring start)
+            struct (fragments.ToArray (), penalties.ToArray ())
 
     /// Create items for a single word given pre-computed fragments and penalties.
     let private wordPartsToItems
@@ -217,6 +202,8 @@ module Text =
     ///
     /// The `hyphenate` function should return FilteredPriorities (use FilteredPriorities.fromLiangEnglish for
     /// English text, or FilteredPriorities.unfiltered to opt out of min-length filtering).
+    /// Priority i permits a break after i+1 UTF-16 code units when odd. Positions inside
+    /// a grapheme cluster or outside the word are ignored.
     ///
     /// Note that the resulting text may contain "overfull" lines: lines which don't fit into the line width.
     /// It's up to you to deal with this appropriately.

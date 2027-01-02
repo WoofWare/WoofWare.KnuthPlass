@@ -220,3 +220,19 @@ sideration."
                     liangHyphenate
                     text
         }
+
+    [<TestCase("\U00010400")>]
+    [<TestCase("e\u0301")>]
+    [<TestCase("\U0001F469\u200D\U0001F4BB")>]
+    let ``Hyphenation preserves text elements`` (element : string) =
+        let everywhere (word : string) =
+            FilteredPriorities.unfiltered (Array.create (word.Length - 1) 1uy)
+
+        Text.format
+            (LineBreakOptions.DefaultMonospace 2.0f)
+            Text.defaultWordWidth
+            Items.monospaceGlue
+            Hyphenation.DEFAULT_PENALTY
+            everywhere
+            (element + "ab")
+        |> shouldEqual (element + "-" + Environment.NewLine + "ab")
